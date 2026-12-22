@@ -15,14 +15,20 @@ from atw.utils.timeutil import dt_to_z, utc_now
 class MockNotifier:
     channel = "mock"
 
-    def __init__(self, sink: Path):
+    def __init__(self, sink: Path, *, channel: str = "mock"):
+        self.channel = channel
         self.sink = Path(sink)
         self._lock = threading.Lock()
         secure_mkdir(self.sink.parent)
 
+    @property
+    def route(self) -> str:
+        return "local"
+
     def send(self, message: NotificationMessage) -> SendResult:
         record = {
             "sent_at": dt_to_z(utc_now()),
+            "channel": self.channel,
             "title": message.title,
             "text": message.text,
         }
@@ -33,7 +39,7 @@ class MockNotifier:
                     handle.flush()
                     os.fsync(handle.fileno())
                 secure_chmod(self.sink, 0o600)
-            return SendResult(ok=True, detail="mock")
+            return SendResult(ok=True, detail="mock", route="local")
         except OSError as exc:
             return SendResult(ok=False, error=f"mock 写入失败: {type(exc).__name__}")
 

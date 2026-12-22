@@ -156,6 +156,8 @@ def test_receipt_accepted_rejected_timeout(runner: CliRunner, atw_home) -> None:
 
 
 def test_notify_test_mock(runner: CliRunner, atw_home) -> None:
+    import yaml
+
     cfg, paths = atw_home
     result = _invoke(runner, paths.root, "notify", "test", "--json")
     assert result.exit_code == 0, result.output
@@ -163,6 +165,18 @@ def test_notify_test_mock(runner: CliRunner, atw_home) -> None:
     assert data["ok"] is True
     assert data["channel"] == "mock"
     assert paths.mock_notifications_file.exists()
+
+    raw_cfg = yaml.safe_load(paths.config_file.read_text(encoding="utf-8"))
+    raw_cfg["notification"]["channels"] = {
+        "ops_mock": {"provider": "mock", "keyword": "OPS", "rate_limit_per_minute": 10}
+    }
+    paths.config_file.write_text(yaml.safe_dump(raw_cfg, allow_unicode=True), encoding="utf-8")
+    named = _invoke(runner, paths.root, "notify", "test", "--channel", "ops_mock", "--json")
+    assert named.exit_code == 0, named.output
+    named_data = json.loads(named.stdout)
+    assert named_data["ok"] is True
+    assert named_data["channel"] == "ops_mock"
+    assert named_data["title"].startswith("[OPS] ")
 
 
 def test_notifications_snapshot(runner: CliRunner, atw_home, repo) -> None:

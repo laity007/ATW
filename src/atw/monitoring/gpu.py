@@ -125,6 +125,8 @@ class GpuMonitor:
         self._initialized = False
         self._error: str | None = None
         self._nvml = None
+        self._last_util_ts: dict[str, int] = {}
+        self._util_supported: dict[str, bool] = {}
 
     def _init(self) -> bool:
         if self._initialized:
@@ -163,24 +165,33 @@ class GpuMonitor:
             if not ok:
                 return {"available": False, "reason": self._error, "devices": []}
             devices = []
+            proc_util_supported = False
             try:
                 for index in range(self._nvml.nvmlDeviceGetCount()):
                     handle = self._nvml.nvmlDeviceGetHandleByIndex(index)
                     uuid = self._nvml.nvmlDeviceGetUUID(handle)
                     name = self._nvml.nvmlDeviceGetName(handle)
+                    uuid_str = uuid.decode() if isinstance(uuid, bytes) else str(uuid)
                     devices.append(
                         {
                             "index": index,
-                            "uuid": uuid.decode() if isinstance(uuid, bytes) else str(uuid),
+                            "uuid": uuid_str,
                             "name": name.decode() if isinstance(name, bytes) else str(name),
                         }
                     )
+                    if not proc_util_supported:
+                        _, supported = self._probe_process_utilization(handle, uuid_str)
+                        proc_util_supported = proc_util_supported or supported
                 return {
                     "available": True,
                     "reason": None,
                     "devices": devices,
-                    "per_process_utilization_available": False,
-                    "note": "NVML 提供进程级显存，但不提供进程级利用率；gpu_util_below 将为 UNKNOWN",
+                    "per_process_utilization_available": proc_util_supported,
+                    "note": (
+                        "NVML 支持进程级显存与 SM 利用率采样"
+                        if proc_util_supported
+                        else "NVML 提供进程级显存，当前驱动/权限不支持进程级利用率；gpu_util_below 将为 UNKNOWN"
+                    ),
                 }
             except Exception as exc:
                 self._error = f"NVML 设备枚举失败: {self._nvml_error_name(exc)}"
@@ -195,6 +206,7 @@ class GpuMonitor:
             devices: list[GpuDevice] = []
             processes: list[GpuProcess] = []
             process_query_ok = False
+            any_util_available = False
             try:
                 count = pynvml.nvmlDeviceGetCount()
             except Exception as exc:
@@ -207,8 +219,7 @@ class GpuMonitor:
                     uuid = uuid_raw.decode() if isinstance(uuid_raw, bytes) else str(uuid_raw)
                     name_raw = pynvml.nvmlDeviceGetName(handle)
                     name = name_raw.decode() if isinstance(name_raw, bytes) else str(name_raw)
-                    total = self._device_memory(handle)
-                    used = self._device_used_memory(handle)
+                    total, used = self._device_memory_info(handle)
                     util = self._device_utilization(handle)
                     devices.append(
                         GpuDevice(
@@ -222,38 +233,54 @@ class GpuMonitor:
                     )
                     found, ok = self._running_processes(handle, uuid, errors)
                     process_query_ok = process_query_ok or ok
+                    had_cursor = self._last_util_ts.get(uuid, 0) > 0
+                    util_map, util_ok = self._process_utilization(handle, uuid)
+                    if util_ok:
+                        any_util_available = True
+                        for proc in found:
+                            if proc.pid in util_map:
+                                proc.utilization_percent = util_map[proc.pid]
+                            elif had_cursor:
+                                # Cursor already established on this supported device;
+                                # no SM samples in the elapsed window means 0% SM activity.
+                                proc.utilization_percent = 0.0
                     processes.extend(found)
                 except Exception as exc:
                     errors.append(f"GPU {index} 采样失败: {self._nvml_error_name(exc)}")
-            # De-duplicate by (pid, uuid), keeping the larger memory figure.
+            # De-duplicate by (pid, uuid), keeping the larger memory and utilization figures.
             merged: dict[tuple[int, str], GpuProcess] = {}
             for proc in processes:
                 key = (proc.pid, proc.gpu_uuid)
                 current = merged.get(key)
-                if current is None or (proc.memory_mb or 0) > (current.memory_mb or 0):
+                if current is None:
                     merged[key] = proc
+                else:
+                    if (proc.memory_mb or -1) > (current.memory_mb or -1):
+                        current.memory_mb = proc.memory_mb
+                    if proc.utilization_percent is not None:
+                        if (
+                            current.utilization_percent is None
+                            or proc.utilization_percent > current.utilization_percent
+                        ):
+                            current.utilization_percent = proc.utilization_percent
             return GpuSnapshot(
                 available=True,
                 devices=devices,
                 processes=list(merged.values()),
-                per_process_utilization_available=False,
+                per_process_utilization_available=any_util_available,
                 process_metrics_available=process_query_ok and not errors,
                 errors=errors,
             )
 
-    def _device_memory(self, handle) -> float | None:
+    def _device_memory_info(self, handle) -> tuple[float | None, float | None]:
         try:
             mem = self._nvml.nvmlDeviceGetMemoryInfo(handle)
-            return round(mem.total / (1024 * 1024), 1)
+            return (
+                round(mem.total / (1024 * 1024), 1),
+                round(mem.used / (1024 * 1024), 1),
+            )
         except Exception:
-            return None
-
-    def _device_used_memory(self, handle) -> float | None:
-        try:
-            mem = self._nvml.nvmlDeviceGetMemoryInfo(handle)
-            return round(mem.used / (1024 * 1024), 1)
-        except Exception:
-            return None
+            return None, None
 
     def _device_utilization(self, handle) -> float | None:
         try:
@@ -262,37 +289,84 @@ class GpuMonitor:
         except Exception:
             return None
 
+    def _probe_process_utilization(self, handle, uuid: str) -> tuple[dict[int, float], bool]:
+        if uuid in self._util_supported:
+            return {}, self._util_supported[uuid]
+        return self._process_utilization(handle, uuid)
+
+    def _process_utilization(self, handle, uuid: str) -> tuple[dict[int, float], bool]:
+        fn = getattr(self._nvml, "nvmlDeviceGetProcessUtilization", None)
+        if fn is None:
+            self._util_supported[uuid] = False
+            return {}, False
+        last_ts = self._last_util_ts.get(uuid, 0)
+        not_avail = getattr(self._nvml, "NVML_VALUE_NOT_AVAILABLE", None)
+        try:
+            samples = fn(handle, last_ts) or []
+        except Exception as exc:
+            name = self._nvml_error_name(exc)
+            if "NotFound" in name:
+                # NVML returns NotFound when no new samples were recorded since last_ts.
+                # Only treat as available if the device is already known to support it.
+                return {}, bool(self._util_supported.get(uuid, False))
+            self._util_supported[uuid] = False
+            return {}, False
+
+        self._util_supported[uuid] = True
+        max_ts = last_ts
+        util_by_pid: dict[int, float] = {}
+        for sample in samples:
+            pid = int(getattr(sample, "pid", -1))
+            ts = int(getattr(sample, "timeStamp", 0))
+            if ts > max_ts:
+                max_ts = ts
+            if pid <= 0:
+                continue
+            sm = getattr(sample, "smUtil", None)
+            if sm is None or (not_avail is not None and sm == not_avail):
+                continue
+            sm_val = float(sm)
+            if 0.0 <= sm_val <= 100.0:
+                prev = util_by_pid.get(pid)
+                if prev is None or sm_val > prev:
+                    util_by_pid[pid] = sm_val
+        if max_ts > last_ts:
+            self._last_util_ts[uuid] = max_ts
+        return util_by_pid, True
+
     def _running_processes(
         self, handle, uuid: str, errors: list[str]
     ) -> tuple[list[GpuProcess], bool]:
         out: list[GpuProcess] = []
         query_ok = False
-        for fn_name in (
-            "nvmlDeviceGetComputeRunningProcesses_v3",
-            "nvmlDeviceGetComputeRunningProcesses",
-            "nvmlDeviceGetGraphicsRunningProcesses_v3",
-            "nvmlDeviceGetGraphicsRunningProcesses",
-        ):
-            fn = getattr(self._nvml, fn_name, None)
-            if fn is None:
-                continue
-            try:
-                entries = fn(handle) or []
-                query_ok = True
-                for proc in entries:
-                    pid = int(getattr(proc, "pid", -1))
-                    if pid <= 0:
-                        continue
-                    used = getattr(proc, "usedGpuMemory", None)
-                    memory_mb = None
-                    if used is not None and used != getattr(
-                        self._nvml, "NVML_VALUE_NOT_AVAILABLE", None
-                    ):
-                        if used < (1 << 60):
+        not_avail = getattr(self._nvml, "NVML_VALUE_NOT_AVAILABLE", None)
+        # Try _v3 first per category and short-circuit on success to avoid duplicate NVML IPC.
+        groups = (
+            ("nvmlDeviceGetComputeRunningProcesses_v3", "nvmlDeviceGetComputeRunningProcesses"),
+            ("nvmlDeviceGetGraphicsRunningProcesses_v3", "nvmlDeviceGetGraphicsRunningProcesses"),
+        )
+        for group in groups:
+            for fn_name in group:
+                fn = getattr(self._nvml, fn_name, None)
+                if fn is None:
+                    continue
+                try:
+                    entries = fn(handle) or []
+                    query_ok = True
+                    for proc in entries:
+                        pid = int(getattr(proc, "pid", -1))
+                        if pid <= 0:
+                            continue
+                        used = getattr(proc, "usedGpuMemory", None)
+                        memory_mb = None
+                        if used is not None and used != not_avail and used < (1 << 60):
                             memory_mb = round(used / (1024 * 1024), 1)
-                    out.append(GpuProcess(pid=pid, gpu_uuid=uuid, memory_mb=memory_mb))
-            except Exception as exc:
-                name = self._nvml_error_name(exc)
-                if "NotSupported" not in name:
+                        out.append(GpuProcess(pid=pid, gpu_uuid=uuid, memory_mb=memory_mb))
+                    break
+                except Exception as exc:
+                    name = self._nvml_error_name(exc)
+                    if "NotSupported" in name or "FunctionNotFound" in name:
+                        continue
                     errors.append(f"{fn_name} 不可用: {name}")
+                    break
         return out, query_ok

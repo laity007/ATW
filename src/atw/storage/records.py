@@ -57,7 +57,9 @@ class TaskRecord:
             evidence=Evidence.model_validate_json(row["evidence_json"])
             if row["evidence_json"]
             else None,
-            rules=RulesSpec.model_validate_json(row["rules_json"]),
+            rules=RulesSpec.model_validate_json(
+                row["rules_json"], context={"max_rule_depth": 16}
+            ),
             notifications=NotificationSettings.model_validate_json(row["notifications_json"]),
             runtime=json.loads(row["runtime_json"] or "{}"),
             created_at=parse_iso(row["created_at"]),

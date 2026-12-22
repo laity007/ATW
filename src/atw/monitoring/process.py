@@ -238,21 +238,35 @@ class ProcessMonitor:
             self._procs[ident] = proc
         return proc
 
+    def _drop_identity(self, ident: ProcessIdentity) -> None:
+        self._procs.pop(ident, None)
+        self._primed.discard(ident)
+
+    def prune(self, active_identities: set[ProcessIdentity]) -> None:
+        """Drop cached Process handles and CPU priming state for untracked identities."""
+        for ident in list(self._procs):
+            if ident not in active_identities:
+                self._procs.pop(ident, None)
+        self._primed.intersection_update(active_identities)
+
     def _check_identity(
         self, ident: ProcessIdentity
     ) -> tuple[bool, psutil.Process | None, str | None]:
         try:
             proc = self._get_process(ident)
             if proc.status() == psutil.STATUS_ZOMBIE:
+                self._drop_identity(ident)
                 return False, None, None
             actual = float(proc.create_time())
         except psutil.NoSuchProcess:
+            self._drop_identity(ident)
             return False, None, None
         except psutil.AccessDenied:
             return False, None, f"PID {ident.pid} 无权访问"
         except OSError as exc:
             return False, None, f"PID {ident.pid} 读取失败: {exc}"
         if abs(actual - ident.create_time_epoch) > self.tolerance:
+            self._drop_identity(ident)
             return False, None, f"PID {ident.pid} 创建时间变化，判定原进程已退出（PID 复用）"
         return True, proc, None
 
@@ -324,10 +338,8 @@ class ProcessMonitor:
                     alive_keys.add(child.identity)
                     members.append(child)
 
-        # Drop cached Process objects for dead identities to avoid unbounded growth.
-        for ident in list(self._procs):
-            if ident not in alive_keys:
-                self._procs.pop(ident, None)
+        # NOTE: Do NOT evict other tasks' cached Process objects here;
+        # Supervisor.tick() calls prune(all_active_identities) once per cycle.
 
         cpu_sum = 0.0
         cpu_available = False

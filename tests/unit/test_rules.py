@@ -304,3 +304,47 @@ def test_conflict_detected() -> None:
     failure, _ = engine.evaluate_failure("t", rules, ctx(ev=evidence(matched={"done"})))
     assert success.truth == TRUE
     assert failure.truth == TRUE
+
+
+def test_log_matches_regex_counts_as_positive_evidence() -> None:
+    rules = RulesSpec.model_validate(
+        {
+            "success": {
+                "all": [
+                    {"kind": "process_tree_exited"},
+                    {"kind": "log_matches_regex", "pattern": r"exit_code=0$"},
+                ]
+            }
+        }
+    )
+    ev = evidence()
+    ev.log.matched_regex.add(r"exit_code=0$")
+    result = RuleEngine().evaluate_success("t", rules, ctx(ev=ev))
+    assert result.truth == TRUE
+
+
+def test_unsafe_regex_rejected_at_validation() -> None:
+    import pytest
+    from pydantic import ValidationError
+
+    for bad in (r"(a+)+$", r"(?=foo)bar", r"(abc)\1", r"([a-z]+)*x"):
+        with pytest.raises(ValidationError):
+            Condition.model_validate({"kind": "log_matches_regex", "pattern": bad})
+
+
+def test_gpu_util_below_evaluates_when_per_process_util_available() -> None:
+    warning = WarningRule(id="gpu-idle", kind="gpu_util_below", percent=10.0)
+    gpu_idle = GpuSnapshot(
+        available=True,
+        devices=[],
+        processes=[GpuProcess(pid=10, gpu_uuid="GPU-1", memory_mb=4096.0, utilization_percent=2.0)],
+        per_process_utilization_available=True,
+    )
+    gpu_busy = GpuSnapshot(
+        available=True,
+        devices=[],
+        processes=[GpuProcess(pid=10, gpu_uuid="GPU-1", memory_mb=4096.0, utilization_percent=85.0)],
+        per_process_utilization_available=True,
+    )
+    assert RuleEngine().evaluate_warning("t", warning, ctx(gpu=gpu_idle)).truth == TRUE
+    assert RuleEngine().evaluate_warning("t", warning, ctx(gpu=gpu_busy)).truth == FALSE

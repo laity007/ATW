@@ -99,6 +99,7 @@
                 "process_exited",
                 "process_tree_exited",
                 "log_contains",
+                "log_matches_regex",
                 "log_not_updated",
                 "file_exists_fresh",
                 "file_size_above",
@@ -152,6 +153,20 @@
           ],
           "default": null,
           "title": "Path"
+        },
+        "pattern": {
+          "anyOf": [
+            {
+              "maxLength": 512,
+              "minLength": 1,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Pattern"
         },
         "percent": {
           "anyOf": [
@@ -310,6 +325,14 @@
           ],
           "default": null
         },
+        "logs": {
+          "items": {
+            "$ref": "#/$defs/LogSpec"
+          },
+          "maxItems": 16,
+          "title": "Logs",
+          "type": "array"
+        },
         "result_files": {
           "items": {
             "type": "string"
@@ -438,6 +461,7 @@
                 "process_exited",
                 "process_tree_exited",
                 "log_contains",
+                "log_matches_regex",
                 "log_not_updated",
                 "file_exists_fresh",
                 "file_size_above",
@@ -491,6 +515,20 @@
           ],
           "default": null,
           "title": "Path"
+        },
+        "pattern": {
+          "anyOf": [
+            {
+              "maxLength": 512,
+              "minLength": 1,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Pattern"
         },
         "percent": {
           "anyOf": [
@@ -567,6 +605,40 @@
     "NotificationSettings": {
       "additionalProperties": false,
       "properties": {
+        "channels": {
+          "anyOf": [
+            {
+              "items": {
+                "type": "string"
+              },
+              "maxItems": 16,
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Channels"
+        },
+        "event_channels": {
+          "anyOf": [
+            {
+              "additionalProperties": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Event Channels"
+        },
         "on_accepted": {
           "default": true,
           "title": "On Accepted",
@@ -1251,6 +1323,7 @@
                 "process_exited",
                 "process_tree_exited",
                 "log_contains",
+                "log_matches_regex",
                 "log_not_updated",
                 "file_exists_fresh",
                 "file_size_above",
@@ -1317,6 +1390,20 @@
           ],
           "default": null,
           "title": "Path"
+        },
+        "pattern": {
+          "anyOf": [
+            {
+              "maxLength": 512,
+              "minLength": 1,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Pattern"
         },
         "percent": {
           "anyOf": [

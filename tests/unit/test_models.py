@@ -132,3 +132,30 @@ def test_rule_depth_limit() -> None:
     with pytest.raises(AtwError) as exc:
         parse_request_json(json.dumps(data).encode())
     assert exc.value.code == SCHEMA_VALIDATION_FAILED
+    # Increasing max_rule_depth via context allows deeper trees.
+    model, _ = parse_request_json(json.dumps(data).encode(), max_rule_depth=12)
+    assert isinstance(model, RegisterRequest)
+    # Tightening max_rule_depth rejects shallower trees.
+    with pytest.raises(AtwError) as exc2:
+        parse_request_json(json.dumps(data).encode(), max_rule_depth=5)
+    assert exc2.value.code == SCHEMA_VALIDATION_FAILED
+
+
+def test_config_health_summary_timezone_precedence() -> None:
+    from zoneinfo import ZoneInfo
+
+    from atw.config import Config
+
+    cfg = Config.model_validate(
+        {
+            "timezone": "UTC",
+            "health_summary": {"enabled": True, "time": "08:00", "timezone": "Asia/Shanghai"},
+        }
+    )
+    assert cfg.health_zone() == ZoneInfo("Asia/Shanghai")
+
+    cfg_fallback = Config.model_validate({"timezone": "America/New_York"})
+    assert cfg_fallback.health_zone() == ZoneInfo("America/New_York")
+
+    with pytest.raises(ValidationError):
+        Config.model_validate({"health_summary": {"timezone": "Invalid/No_Such_Zone"}})

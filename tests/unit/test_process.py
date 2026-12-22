@@ -156,3 +156,47 @@ def test_parent_exits_child_survives(tmp_path: Path) -> None:
         if parent.poll() is None:
             parent.kill()
         parent.stdout.close() if parent.stdout else None
+
+
+def test_multi_task_snapshot_does_not_evict_and_prune_cleans_primed() -> None:
+    procs = [
+        subprocess.Popen(
+            [PYTHON, "-c", "x = 0\nwhile True:\n    x += 1\n"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        for _ in range(2)
+    ]
+    try:
+        time.sleep(0.15)
+        monitor = ProcessMonitor(create_time_tolerance=0.05)
+        idents = [
+            ProcessIdentity(p.pid, psutil.Process(p.pid).create_time()) for p in procs
+        ]
+        targets = [
+            Target(kind="pid", pid=i.pid, create_time_epoch=i.create_time_epoch) for i in idents
+        ]
+        # Warm-up cycle for both tasks: neither should evict the other.
+        s0 = monitor.snapshot(targets[0], [idents[0]], idents[0])
+        s1 = monitor.snapshot(targets[1], [idents[1]], idents[1])
+        assert not s0.cpu_available and not s1.cpu_available
+        assert idents[0] in monitor._procs and idents[1] in monitor._procs
+        assert idents[0] in monitor._primed and idents[1] in monitor._primed
+
+        time.sleep(0.35)
+        m0 = monitor.snapshot(targets[0], [idents[0]], idents[0])
+        m1 = monitor.snapshot(targets[1], [idents[1]], idents[1])
+        assert m0.cpu_available and (m0.cpu_percent or 0.0) > 5.0
+        assert m1.cpu_available and (m1.cpu_percent or 0.0) > 5.0
+
+        # Prune to only the first task drops the second from both caches.
+        monitor.prune({idents[0]})
+        assert idents[0] in monitor._procs and idents[0] in monitor._primed
+        assert idents[1] not in monitor._procs and idents[1] not in monitor._primed
+    finally:
+        for p in procs:
+            p.terminate()
+            try:
+                p.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                p.kill()

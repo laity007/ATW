@@ -10,6 +10,8 @@ from typing import Protocol
 class NotificationMessage:
     title: str
     text: str
+    event_type: str | None = None
+    task_id: str | None = None
 
 
 @dataclass(slots=True)

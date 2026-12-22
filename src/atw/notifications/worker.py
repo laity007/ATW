@@ -1,4 +1,4 @@
-"""Durable outbox worker: rate limit, priority, exponential backoff."""
+"""Durable outbox worker: per-channel rate limit, priority, exponential backoff."""
 
 from __future__ import annotations
 
@@ -21,19 +21,34 @@ class OutboxWorker:
     def __init__(
         self,
         repo: Repository,
-        notifier: Notifier,
+        notifier: Notifier | dict[str, Notifier],
         config: NotificationConfig,
         *,
+        rate_limits: dict[str, int] | None = None,
         clock: Callable[[], datetime] = utc_now,
     ):
         self.repo = repo
-        self.notifier = notifier
+        if isinstance(notifier, dict):
+            self._notifiers: dict[str, Notifier] = dict(notifier)
+            self.notifier: Notifier | None = next(iter(self._notifiers.values()), None)
+        else:
+            self._notifiers = {notifier.channel: notifier}
+            self.notifier = notifier
+        self._rate_limits: dict[str, int] = dict(rate_limits or {})
         self.config = config
         self.clock = clock
         self._stop = threading.Event()
         self._state_lock = threading.Lock()
         self._abandon_result = False
         self._thread: threading.Thread | None = None
+
+    def _close_notifiers(self) -> None:
+        seen: set[int] = set()
+        for item in self._notifiers.values():
+            if id(item) in seen:
+                continue
+            seen.add(id(item))
+            item.close()
 
     def start(self, interval: float) -> None:
         thread = threading.Thread(
@@ -45,12 +60,12 @@ class OutboxWorker:
     def close(self) -> None:
         self._stop.set()
         if self._thread is None:
-            self.notifier.close()
+            self._close_notifiers()
             return
         self._thread.join(timeout=SHUTDOWN_WAIT_SECONDS)
         if self._thread.is_alive():
             # Fence off SQLite before the service closes it and releases its lock.
-            # The worker owns the notifier until the in-flight send returns.
+            # The worker owns the notifiers until the in-flight send returns.
             with self._state_lock:
                 self._abandon_result = True
             logger.warning("通知 worker 停止等待超时，未确认的通知保留在队列中")
@@ -64,30 +79,62 @@ class OutboxWorker:
                     logger.exception("处理通知队列失败（下个周期重试）")
                 self._stop.wait(interval)
         finally:
-            self.notifier.close()
+            self._close_notifiers()
 
-    def _rate_allowed(self, now: datetime) -> bool:
+    def _limit_for(self, channel: str) -> int:
+        return self._rate_limits.get(channel, self.config.rate_limit_per_minute)
+
+    def _rate_allowed(self, channel: str, now: datetime) -> bool:
         window_start = now - timedelta(minutes=1)
-        used = self.repo.outbox_deliveries_since(self.notifier.channel, window_start)
-        return used < self.config.rate_limit_per_minute
+        used = self.repo.outbox_deliveries_since(channel, window_start)
+        return used < self._limit_for(channel)
+
+    def _resolve_notifier(self, channel: str) -> Notifier | None:
+        if channel in self._notifiers:
+            return self._notifiers[channel]
+        # Backward compatibility: single-notifier setups created before multi-channel routing.
+        if len(self._notifiers) == 1 and self.notifier is not None and not self.config.channels:
+            return self.notifier
+        return None
 
     def run_once(self, limit: int = 10) -> int:
         now = self.clock()
         with self._state_lock:
-            if self._stop.is_set() or not self._rate_allowed(now):
+            if self._stop.is_set():
                 return 0
             pending = self.repo.pending_outbox(now, limit=limit)
         sent = 0
+        throttled: set[str] = set()
         for row in pending:
             row_id = int(row["id"])
+            channel = str(row["channel"])
+            if channel in throttled:
+                continue
             with self._state_lock:
-                if self._stop.is_set() or not self._rate_allowed(self.clock()):
+                if self._stop.is_set():
                     break
+                if not self._rate_allowed(channel, self.clock()):
+                    throttled.add(channel)
+                    continue
+                target_notifier = self._resolve_notifier(channel)
+                if target_notifier is None:
+                    failed_at = self.clock()
+                    self.repo.defer_outbox(
+                        row_id,
+                        next_attempt_at=failed_at + timedelta(minutes=10),
+                        failed_at=failed_at,
+                        error=f"未配置的通知通道: {channel}",
+                        error_code="unknown_channel",
+                        max_attempts=self.config.max_attempts,
+                    )
+                    continue
                 try:
                     payload = json.loads(row["payload_json"])
                     message = NotificationMessage(
                         title=str(payload.get("title") or "[ATW] 通知"),
                         text=str(payload.get("text") or ""),
+                        event_type=row["event_type"],
+                        task_id=row["task_id"],
                     )
                 except (ValueError, TypeError, AttributeError):
                     failed_at = self.clock()
@@ -100,7 +147,7 @@ class OutboxWorker:
                         max_attempts=self.config.max_attempts,
                     )
                     continue
-            result = self.notifier.send(message)
+            result = target_notifier.send(message)
             with self._state_lock:
                 if self._abandon_result:
                     break

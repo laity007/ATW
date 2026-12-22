@@ -37,7 +37,7 @@ from atw.models.task import (
     parse_request_json,
     request_content_hash,
 )
-from atw.monitoring.evidence import evidence_paths
+from atw.monitoring.evidence import evidence_paths, log_rule_paths
 from atw.monitoring.process import ProcessMonitor
 from atw.monitoring.progress import PROGRESS_ADAPTER, PROGRESS_KEY, normalize_progress
 from atw.notifications.templates import render_event
@@ -77,6 +77,8 @@ class TaskService:
         session_id: str,
         boot_id: str,
         channel: str,
+        default_channels: list[str] | None = None,
+        available_channels: set[str] | None = None,
         clock=utc_now,
     ):
         self.cfg = cfg
@@ -87,6 +89,12 @@ class TaskService:
         self.session_id = session_id
         self.boot_id = boot_id
         self.channel = channel
+        self.default_channels = list(default_channels) if default_channels else [channel]
+        self.available_channels = (
+            set(available_channels)
+            if available_channels is not None
+            else (set(cfg.notification.channels) | {channel} | set(self.default_channels))
+        )
         self.clock = clock
         self.roots = resolve_allowed_roots(cfg)
         self.node_label = (
@@ -130,7 +138,7 @@ class TaskService:
     def handle_raw(self, raw: bytes, *, filename_id: str) -> Receipt:
         now = ensure_utc(self.clock())
         try:
-            model, data = parse_request_json(raw)
+            model, data = parse_request_json(raw, max_rule_depth=self.cfg.max_rule_depth)
         except AtwError as exc:
             data = self._try_json(raw)
             request_id = _safe_id((data or {}).get("request_id"), filename_id)
@@ -220,6 +228,7 @@ class TaskService:
             )
         try:
             self._validate_evidence(model.evidence, model.rules)
+            self._validate_channels(model.notifications)
             progress = self._progress_config(getattr(model, "progress", None), model.evidence)
         except AtwError as exc:
             return self._reject_model(
@@ -418,6 +427,7 @@ class TaskService:
         )
         try:
             self._validate_evidence(new_evidence, new_rules)
+            self._validate_channels(new_notifications)
             current_progress = task.runtime.get(PROGRESS_KEY, {}).get("config")
             if "progress" in changes.model_fields_set:
                 requested_progress = changes.progress
@@ -562,11 +572,26 @@ class TaskService:
             )
             if evidence.log is not None:
                 validate_read_path(evidence.log.path, self.roots, field="evidence.log.path")
+            for index, spec in enumerate(evidence.logs):
+                validate_read_path(spec.path, self.roots, field=f"evidence.logs[{index}].path")
             for index, path in enumerate(evidence.result_files):
                 validate_read_path(path, self.roots, field=f"evidence.result_files[{index}]")
         result_files = evidence.result_files if evidence is not None else []
         for path in evidence_paths(rules, result_files):
             validate_read_path(path, self.roots, field="rule.path")
+        for path in log_rule_paths(rules):
+            validate_read_path(path, self.roots, field="rule.path")
+
+    def _validate_channels(self, notifications: Any) -> None:
+        refs = notifications.referenced_channels()
+        if not refs:
+            return
+        unknown = sorted(ch for ch in refs if ch not in self.available_channels)
+        if unknown:
+            raise AtwError(
+                SCHEMA_VALIDATION_FAILED,
+                f"请求引用了未配置的通知通道: {', '.join(unknown)}",
+            )
 
     def _accepted_notification(
         self,
@@ -592,7 +617,11 @@ class TaskService:
         if model.notifications.on_accepted:
             try:
                 message = render_event(
-                    "MONITOR_ACCEPTED", record, payload, node_label=self.node_label
+                    "MONITOR_ACCEPTED",
+                    record,
+                    payload,
+                    node_label=self.node_label,
+                    keyword=self.cfg.notification.keyword,
                 )
             except Exception:
                 logger.exception("接入通知渲染失败 task_id=%s", record.task_id)
@@ -605,18 +634,36 @@ class TaskService:
             payload=event_payload,
             now=now,
         )
-        if message is not None:
-            self.repo.enqueue_notification(
-                conn,
-                task_id=record.task_id,
-                event_type="MONITOR_ACCEPTED",
-                instance=instance,
-                channel=self.channel,
-                title=message.title,
-                text=message.text,
-                priority=0,
-                now=now,
-            )
+        if model.notifications.on_accepted:
+            for ch in model.notifications.target_channels("MONITOR_ACCEPTED", self.default_channels):
+                ch_kw = self.cfg.notification.keyword_for(ch)
+                ch_msg = message
+                if ch_kw != self.cfg.notification.keyword or ch_msg is None:
+                    try:
+                        ch_msg = render_event(
+                            "MONITOR_ACCEPTED",
+                            record,
+                            payload,
+                            node_label=self.node_label,
+                            keyword=ch_kw,
+                        )
+                    except Exception:
+                        logger.exception(
+                            "接入通知渲染失败 task_id=%s channel=%s", record.task_id, ch
+                        )
+                        ch_msg = None
+                if ch_msg is not None:
+                    self.repo.enqueue_notification(
+                        conn,
+                        task_id=record.task_id,
+                        event_type="MONITOR_ACCEPTED",
+                        instance=instance,
+                        channel=ch,
+                        title=ch_msg.title,
+                        text=ch_msg.text,
+                        priority=0,
+                        now=now,
+                    )
 
     def _reject_model(
         self,

@@ -5,15 +5,14 @@ from __future__ import annotations
 import base64
 import hashlib
 import hmac
-import ipaddress
 import time
 import urllib.parse
 from collections.abc import Callable
 
 import httpx
-from httpx._utils import URLPattern, get_environment_proxies
 
 from atw.notifications.base import NotificationMessage, SendResult
+from atw.notifications.proxy import describe_route
 
 
 def sign_webhook(webhook: str, secret: str, timestamp_ms: int) -> str:
@@ -35,47 +34,27 @@ class DingTalkNotifier:
         webhook: str,
         secret: str,
         *,
+        channel: str = "dingtalk",
         timeout_seconds: float = 10.0,
         client: httpx.Client | None = None,
         clock: Callable[[], float] = time.time,
     ):
+        self.channel = channel
         self.webhook = webhook
         self.secret = secret
         self.timeout = timeout_seconds
         self._client = client or httpx.Client(timeout=timeout_seconds, follow_redirects=True)
         self._owns_client = client is None
         self._clock = clock
-        # Match the same rules and precedence HTTPX uses, including NO_PROXY.
-        self._proxy_rules = sorted(
-            (URLPattern(pattern), proxy)
-            for pattern, proxy in (get_environment_proxies() if client is None else {}).items()
-        )
 
-    def _route(self, url: httpx.URL) -> str:
+    def _route(self, url: str | httpx.URL) -> str:
         if not self._owns_client:
             return "custom"
-        for pattern, proxy in self._proxy_rules:
-            if not pattern.matches(url):
-                continue
-            if proxy is None:
-                return "direct (NO_PROXY)"
-            address = httpx.URL(proxy)
-            host = address.host
-            try:
-                local = ipaddress.ip_address(host).is_loopback
-            except ValueError:
-                local = host.lower() == "localhost"
-            location = "loopback" if local else "remote"
-            scheme = address.scheme if address.scheme in {"http", "https", "socks5", "socks5h"} else "other"
-            return f"proxy ({scheme}, {location})"
-        return "direct"
+        return describe_route(str(url))
 
     @property
     def route(self) -> str:
-        try:
-            return self._route(httpx.URL(self.webhook))
-        except httpx.InvalidURL:
-            return "invalid_url"
+        return self._route(self.webhook)
 
     def send(self, message: NotificationMessage) -> SendResult:
         timestamp_ms = int(self._clock() * 1000)

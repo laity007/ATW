@@ -130,3 +130,145 @@ def test_counts_and_history(tmp_path) -> None:
     assert repo.counts()["tasks"] == 2
     assert repo.counts()["monitoring"] == 2
     db.close()
+
+
+def test_read_only_database_blocks_writes_and_skips_checkpoint(tmp_path) -> None:
+    import pytest
+
+    path = tmp_path / "atw.db"
+    rw = Database(path)
+    rw.connect()
+    with rw.transaction() as conn:
+        Repository(rw).insert_task(conn, _record("ro-1"))
+    rw.close()
+
+    ro = Database(path, read_only=True)
+    ro.connect()
+    assert Repository(ro).get_task("ro-1") is not None
+    assert ro.checkpoint("PASSIVE") is None
+    with pytest.raises(sqlite3.OperationalError):
+        with ro.transaction():
+            pass
+    with pytest.raises(sqlite3.OperationalError):
+        ro.execute("DELETE FROM tasks")
+    ro.close()
+
+
+def test_retention_purges_terminal_tasks_and_disk_files(atw_home) -> None:
+    import os
+
+    _, paths = atw_home
+    db = Database(paths.db_file)
+    db.connect()
+    repo = Repository(db)
+    old = utc_now() - timedelta(days=60)
+    recent = utc_now()
+
+    old_task = _record("old-done")
+    active_task = _record("still-active")
+    with db.transaction() as conn:
+        repo.insert_task(conn, old_task)
+        repo.insert_revision(
+            conn, old_task, request_id="req-old", operation="register", changes_json=None, now=old
+        )
+        repo.record_process(
+            conn,
+            task_id="old-done",
+            pid=101,
+            create_time_epoch=1.0,
+            parent_pid=1,
+            role="root",
+            exe="/bin/py",
+            cmdline="py",
+            username="u",
+            now=old,
+        )
+        repo.insert_request(
+            conn,
+            request_id="req-old",
+            task_id="old-done",
+            operation="register",
+            revision=1,
+            content_hash="h1",
+            status="accepted",
+            content_json="{}",
+            receipt_json="{}",
+            received_at=old,
+            processed_at=old,
+        )
+        repo.finalize(
+            conn,
+            task_id="old-done",
+            state="SUCCESS",
+            reason="done",
+            evidence="ok",
+            runtime={},
+            now=old,
+        )
+
+        repo.insert_task(conn, active_task)
+        repo.insert_request(
+            conn,
+            request_id="req-active",
+            task_id="still-active",
+            operation="register",
+            revision=1,
+            content_hash="h2",
+            status="accepted",
+            content_json="{}",
+            receipt_json="{}",
+            received_at=old,
+            processed_at=old,
+        )
+
+    repo.create_session(
+        session_id="sess-old",
+        instance_id="n",
+        boot_id="b1",
+        boot_confidence="high",
+        pid=1,
+        started_at=old,
+        service_version="1.0",
+    )
+    repo.close_session("sess-old", old, clean=True)
+    repo.create_session(
+        session_id="sess-new",
+        instance_id="n",
+        boot_id="b1",
+        boot_confidence="high",
+        pid=2,
+        started_at=recent,
+        service_version="1.1",
+    )
+
+    # Create old disk files for both tasks.
+    old_files = [
+        paths.accepted / "req-old.json",
+        paths.rejected / "req-bad.json",
+        paths.archive / "old-done.json",
+        paths.receipts / "req-old.json",
+    ]
+    protected_files = [
+        paths.accepted / "req-active.json",
+        paths.receipts / "req-active.json",
+    ]
+    old_epoch = old.timestamp()
+    for p in old_files + protected_files:
+        p.write_text("{}", encoding="utf-8")
+        os.utime(p, (old_epoch, old_epoch))
+
+    removed = repo.purge_retention(30, paths=paths)
+    assert removed["tasks"] == 1
+    assert removed["processes"] == 1
+    assert removed["task_revisions"] == 1
+    assert removed["requests"] == 1
+    assert removed["sessions"] == 1
+    assert removed["files"] == 4
+    assert repo.get_task("old-done") is None
+    assert repo.get_task("still-active") is not None
+    assert repo.last_session()["session_id"] == "sess-new"
+    for p in old_files:
+        assert not p.exists()
+    for p in protected_files:
+        assert p.exists()
+    db.close()

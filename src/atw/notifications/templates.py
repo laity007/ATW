@@ -22,8 +22,10 @@ EVENT_TITLES = {
 }
 
 
-def _title(event_type: str, title: str | None = None) -> str:
-    return f"[ATW] {title or EVENT_TITLES.get(event_type, event_type)}"
+def _title(event_type: str, title: str | None = None, *, keyword: str = "ATW") -> str:
+    body = title or EVENT_TITLES.get(event_type, event_type)
+    prefix = f"[{keyword}] " if keyword else ""
+    return f"{prefix}{body}"
 
 
 def _clip(value: str, limit: int = 300) -> str:
@@ -83,14 +85,19 @@ def _evidence_line(record: TaskRecord) -> list[str]:
     lines: list[str] = []
     if record.evidence:
         lines.append(f"- **运行目录：** `{record.evidence.run_directory}`")
-        if record.evidence.log:
-            lines.append(f"- **日志路径：** `{record.evidence.log.path}`")
+        all_logs = record.evidence.all_logs()
+        if len(all_logs) == 1:
+            lines.append(f"- **日志路径：** `{all_logs[0].path}`")
+        elif len(all_logs) > 1:
+            lines.append("- **日志路径：**\n" + _path_list([s.path for s in all_logs]))
         if record.evidence.result_files:
             lines.append("- **结果路径：**\n" + _path_list(record.evidence.result_files))
     return lines
 
 
-def _progress_message(record: TaskRecord, payload: dict[str, Any], node: str) -> NotificationMessage:
+def _progress_message(
+    record: TaskRecord, payload: dict[str, Any], node: str, *, keyword: str = "ATW"
+) -> NotificationMessage:
     name = " ".join(record.name.split())
     sample = payload.get("work_progress")
     elapsed = duration_text(payload.get("elapsed_seconds") or 0)
@@ -128,7 +135,7 @@ def _progress_message(record: TaskRecord, payload: dict[str, Any], node: str) ->
             )
         if len(active) > 2:
             current.append(f"另有 {len(active) - 2} 项运行中")
-    title = _title("PROGRESS", f"{name} · {status}")
+    title = _title("PROGRESS", f"{name} · {status}", keyword=keyword)
     lines = [f"### {title}"]
     if details:
         lines.extend(["", " · ".join(details)])
@@ -142,10 +149,11 @@ def render_event(
     payload: dict[str, Any],
     *,
     node_label: str,
+    keyword: str = "ATW",
 ) -> NotificationMessage:
     if event_type == "PROGRESS":
-        return _progress_message(record, payload, node_label)
-    title = _title(event_type, payload.get("title"))
+        return _progress_message(record, payload, node_label, keyword=keyword)
+    title = _title(event_type, payload.get("title"), keyword=keyword)
     lines: list[str] = [f"### {title}", ""]
     lines.extend(_base_lines(record, node_label))
 
@@ -216,9 +224,14 @@ def render_event(
 
 
 def render_service_recovered(
-    *, node_label: str, task_count: int, task_ids: list[str], recovered_at: str
+    *,
+    node_label: str,
+    task_count: int,
+    task_ids: list[str],
+    recovered_at: str,
+    keyword: str = "ATW",
 ) -> NotificationMessage:
-    title = _title("SERVICE_RECOVERED")
+    title = _title("SERVICE_RECOVERED", keyword=keyword)
     lines = [
         f"### {title}",
         "",
@@ -246,8 +259,9 @@ def render_daily_health(
     outbox: dict[str, int],
     gpu: dict[str, Any],
     uptime_seconds: float | None,
+    keyword: str = "ATW",
 ) -> NotificationMessage:
-    title = _title("DAILY_HEALTH")
+    title = _title("DAILY_HEALTH", keyword=keyword)
     gpu_text = "可用" if gpu.get("available") else f"不可用（{gpu.get('reason')}）"
     lines = [
         f"### {title}",
@@ -266,8 +280,10 @@ def render_daily_health(
     return NotificationMessage(title=title, text="\n".join(lines))
 
 
-def render_test_message(*, node_label: str, provider: str) -> NotificationMessage:
-    title = _title("NOTIFY_TEST")
+def render_test_message(
+    *, node_label: str, provider: str, keyword: str = "ATW"
+) -> NotificationMessage:
+    title = _title("NOTIFY_TEST", keyword=keyword)
     text = "\n".join(
         [
             f"### {title}",

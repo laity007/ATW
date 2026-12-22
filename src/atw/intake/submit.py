@@ -33,7 +33,9 @@ def read_request(file: Path, limit: int) -> bytes:
     return raw
 
 
-def active_protocols(paths: AtwPaths, repo: Repository) -> list[str]:
+def active_protocols(paths: AtwPaths, repo: Repository | None) -> list[str]:
+    if repo is None:
+        return []
     session = repo.last_session()
     raw = repo.get_state("protocol_capabilities")
     if not session or session["ended_at"] or not raw or not paths.lock_file.is_file():
@@ -54,11 +56,11 @@ def active_protocols(paths: AtwPaths, repo: Repository) -> list[str]:
 
 
 def submit_request(
-    raw: bytes, cfg: Config, paths: AtwPaths, repo: Repository, wait: float
+    raw: bytes, cfg: Config, paths: AtwPaths, repo: Repository | None, wait: float
 ) -> Receipt:
     if len(raw) > cfg.max_json_bytes:
         raise AtwError(FILE_TOO_LARGE, "请求超过服务配置的字节限制")
-    model, data = parse_request_json(raw)
+    model, data = parse_request_json(raw, max_rule_depth=cfg.max_rule_depth)
     request_id = model.request_id
     target = paths.inbox / f"{request_id}.json"
     reserved = getattr(os.path, "isreserved", None)
@@ -69,7 +71,19 @@ def submit_request(
     digest = request_content_hash(data)
 
     def committed() -> Receipt | None:
-        row = repo.get_request_for_file(request_id)
+        if repo is not None:
+            row = repo.get_request_for_file(request_id)
+        elif paths.db_file.exists():
+            from atw.storage.db import Database
+
+            db = Database(paths.db_file, read_only=True)
+            try:
+                db.connect()
+                row = Repository(db).get_request_for_file(request_id)
+            finally:
+                db.close()
+        else:
+            row = None
         if row is None:
             return None
         if row["request_id"] != request_id or row["content_hash"] != digest:
@@ -85,7 +99,10 @@ def submit_request(
         atomic_write_bytes(target, raw, replace=False)
     except FileExistsError:
         try:
-            queued, queued_data = parse_request_json(read_request(target, cfg.max_json_bytes))
+            queued, queued_data = parse_request_json(
+                read_request(target, cfg.max_json_bytes),
+                max_rule_depth=cfg.max_rule_depth,
+            )
         except FileNotFoundError:
             # A consumed file is removed only after the canonical request commits.
             receipt = committed()

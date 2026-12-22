@@ -165,3 +165,74 @@ def test_terminal_task_is_not_reactivated(
     reopen = task_service.process_file(path)
     assert reopen.status == "rejected"
     assert reopen.error.code == "TASK_FINALIZED"
+
+
+def test_sustained_warning_timer_persists_across_service_restart(
+    atw_home, repo, spawn_worker, register_task
+):
+    from atw.config import resolve_allowed_roots
+    from atw.monitoring.evidence import EvidenceMonitor
+    from atw.monitoring.process import ProcessMonitor
+    from atw.monitoring.supervisor import Supervisor
+    from atw.rules.engine import RuleEngine
+    from conftest import UnavailableGpu
+
+    cfg, paths = atw_home
+    proc, run = spawn_worker("long", "timer-persist")
+    try:
+        _, receipt = register_task(
+            proc,
+            run,
+            extra_rules={
+                "warnings": [
+                    {
+                        "id": "idle-60s",
+                        "kind": "elapsed_above",
+                        "seconds": 1,
+                        "duration_seconds": 60,
+                    }
+                ]
+            },
+        )
+        assert receipt.status == "accepted"
+
+        t0 = utc_now()
+        clock = {"now": t0}
+
+        def make_sup() -> Supervisor:
+            return Supervisor(
+                cfg,
+                paths,
+                repo,
+                RuleEngine(),
+                ProcessMonitor(create_time_tolerance=0.05),
+                EvidenceMonitor(roots=resolve_allowed_roots(cfg)),
+                UnavailableGpu(),  # type: ignore[arg-type]
+                channel="mock",
+                clock=lambda: clock["now"],
+            )
+
+        sup1 = make_sup()
+        sup1.tick()
+        clock["now"] = t0 + timedelta(seconds=40)
+        sup1.tick()
+        assert not [r for r in repo.recent_events("task-1") if r["event_type"] == "WARNING"]
+        saved_timers = repo.get_task("task-1").runtime.get("rule_timers")
+        assert saved_timers
+
+        # Simulate service restart with a brand new RuleEngine + Supervisor on same boot_id.
+        _session(repo, boot_id="boot-1", clean=True)
+        clock["now"] = t0 + timedelta(seconds=55)
+        sup2 = make_sup()
+        res = sup2.recover(BootIdentity("boot-1", "high", "test"))
+        assert res["resumed"] == 1
+        assert not [r for r in repo.recent_events("task-1") if r["event_type"] == "WARNING"]
+
+        # Only 6 more seconds later (61s total from t0) -> warning fires without restarting at 0!
+        clock["now"] = t0 + timedelta(seconds=61)
+        sup2.tick()
+        warnings = [r for r in repo.recent_events("task-1") if r["event_type"] == "WARNING"]
+        assert len(warnings) == 1
+    finally:
+        proc.terminate()
+        proc.wait(timeout=10)

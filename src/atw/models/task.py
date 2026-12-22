@@ -20,6 +20,7 @@ from pydantic import (
     PlainSerializer,
     TypeAdapter,
     ValidationError,
+    ValidationInfo,
     WithJsonSchema,
     field_validator,
     model_validator,
@@ -33,6 +34,7 @@ from atw.errors import (
     AtwError,
 )
 from atw.models.progress import ProgressSpec
+from atw.utils.saferegex import validate_safe_regex
 from atw.utils.timeutil import dt_to_z
 
 ID_PATTERN = r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$"
@@ -48,6 +50,7 @@ ConditionKind = Literal[
     "process_exited",
     "process_tree_exited",
     "log_contains",
+    "log_matches_regex",
     "log_not_updated",
     "file_exists_fresh",
     "file_size_above",
@@ -116,6 +119,7 @@ class LogSpec(StrictModel):
 class Evidence(StrictModel):
     run_directory: str = Field(min_length=1, max_length=4096)
     log: LogSpec | None = None
+    logs: list[LogSpec] = Field(default_factory=list, max_length=16)
     result_files: list[str] = Field(default_factory=list, max_length=64)
 
     @field_validator("result_files")
@@ -124,6 +128,19 @@ class Evidence(StrictModel):
         if any(not item or "\x00" in item for item in value):
             raise ValueError("result_files 必须是非空路径字符串")
         return value
+
+    def all_logs(self) -> list[LogSpec]:
+        """Return deduplicated list of all configured log specs (``log`` first, then ``logs``)."""
+        out: list[LogSpec] = []
+        seen: set[str] = set()
+        if self.log is not None:
+            out.append(self.log)
+            seen.add(self.log.path)
+        for spec in self.logs:
+            if spec.path not in seen:
+                out.append(spec)
+                seen.add(spec.path)
+        return out
 
 
 class TaskMeta(StrictModel):
@@ -142,6 +159,52 @@ class NotificationSettings(StrictModel):
     on_warning: bool = True
     progress_interval_minutes: int = Field(default=30, ge=0, le=10080)
     warning_repeat_minutes: int = Field(default=30, ge=1, le=10080)
+    channels: list[str] | None = Field(default=None, max_length=16)
+    event_channels: dict[str, list[str]] | None = None
+
+    @field_validator("channels")
+    @classmethod
+    def _channels(cls, value: list[str] | None) -> list[str] | None:
+        if value is None:
+            return None
+        cleaned = [item.strip() for item in value if item.strip()]
+        if len(cleaned) != len(value):
+            raise ValueError("notifications.channels 中不能包含空通道名")
+        return list(dict.fromkeys(cleaned))
+
+    @field_validator("event_channels")
+    @classmethod
+    def _event_channels(cls, value: dict[str, list[str]] | None) -> dict[str, list[str]] | None:
+        if value is None:
+            return None
+        out: dict[str, list[str]] = {}
+        for event_name, names in value.items():
+            if not event_name.strip():
+                raise ValueError("notifications.event_channels 事件名不能为空")
+            cleaned = [item.strip() for item in names if item.strip()]
+            if len(cleaned) != len(names):
+                raise ValueError(f"notifications.event_channels[{event_name}] 包含空通道名")
+            out[event_name.strip()] = list(dict.fromkeys(cleaned))
+        return out
+
+    def referenced_channels(self) -> set[str]:
+        refs: set[str] = set()
+        if self.channels:
+            refs.update(self.channels)
+        if self.event_channels:
+            for names in self.event_channels.values():
+                refs.update(names)
+        return refs
+
+    def target_channels(self, event_type: str, default_channels: list[str]) -> list[str]:
+        if self.event_channels is not None:
+            if event_type in self.event_channels:
+                return list(self.event_channels[event_type])
+            if "*" in self.event_channels:
+                return list(self.event_channels["*"])
+        if self.channels is not None:
+            return list(self.channels)
+        return list(default_channels)
 
 
 class Condition(StrictModel):
@@ -152,6 +215,7 @@ class Condition(StrictModel):
     any: list[Condition] | None = Field(default=None, min_length=1, max_length=32)
     not_: Condition | None = Field(default=None, alias="not")
     value: str | None = Field(default=None, max_length=4096)
+    pattern: str | None = Field(default=None, min_length=1, max_length=512)
     path: str | None = Field(default=None, max_length=4096)
     percent: float | None = Field(default=None, ge=0.0, le=100.0)
     mb: float | None = Field(default=None, gt=0.0)
@@ -197,7 +261,8 @@ class Condition(StrictModel):
         allowed: dict[str, set[str]] = {
             "process_exited": set(),
             "process_tree_exited": set(),
-            "log_contains": {"value"},
+            "log_contains": {"value", "path"},
+            "log_matches_regex": {"pattern", "path"},
             "log_not_updated": {"seconds"},
             "file_exists_fresh": {"path"},
             "file_size_above": {"path", "bytes"},
@@ -214,6 +279,7 @@ class Condition(StrictModel):
 
         required: dict[str, tuple[str, ...]] = {
             "log_contains": ("value",),
+            "log_matches_regex": ("pattern",),
             "log_not_updated": ("seconds",),
             "file_exists_fresh": ("path",),
             "file_size_above": ("path", "bytes"),
@@ -225,6 +291,8 @@ class Condition(StrictModel):
         for field_name in required.get(kind, ()):
             if getattr(self, field_name) is None:
                 raise ValueError(f"规则 {kind} 缺少必填字段 {field_name}")
+        if kind == "log_matches_regex" and self.pattern is not None:
+            validate_safe_regex(self.pattern)
         return self
 
     def _provided_fields(self) -> set[str]:
@@ -272,18 +340,21 @@ class RulesSpec(StrictModel):
     max_runtime_action: Literal["warn", "failed", "unknown"] = "warn"
 
     @model_validator(mode="after")
-    def _limits(self) -> RulesSpec:
+    def _limits(self, info: ValidationInfo) -> RulesSpec:
+        ctx = info.context if isinstance(info.context, dict) else {}
+        raw_depth = ctx.get("max_rule_depth", 8)
+        max_depth = int(raw_depth) if raw_depth is not None else 8
         for label, cond in (("success", self.success), ("failure", self.failure)):
             if cond is None:
                 continue
             depth = condition_depth(cond)
             nodes = condition_nodes(cond)
-            if depth > 8:
-                raise ValueError(f"{label} 规则嵌套过深 ({depth} > 8)")
+            if depth > max_depth:
+                raise ValueError(f"{label} 规则嵌套过深 ({depth} > {max_depth})")
             if nodes > MAX_CONDITION_NODES:
                 raise ValueError(f"{label} 规则节点过多 ({nodes})")
         for warning in self.warnings:
-            if condition_depth(warning) > 8 or condition_nodes(warning) > MAX_CONDITION_NODES:
+            if condition_depth(warning) > max_depth or condition_nodes(warning) > MAX_CONDITION_NODES:
                 raise ValueError(f"warning {warning.id} 规则过大")
         return self
 
@@ -365,7 +436,7 @@ _PROGRESS_ADAPTER: TypeAdapter[Any] = TypeAdapter(ProgressTaskRequest)
 
 
 def _condition_has_evidence(cond: Condition) -> bool:
-    if cond.kind in {"log_contains", "file_exists_fresh", "file_size_above"}:
+    if cond.kind in {"log_contains", "log_matches_regex", "file_exists_fresh", "file_size_above"}:
         return True
     for child in (cond.all or []) + (cond.any or []):
         if _condition_has_evidence(child):
@@ -375,9 +446,12 @@ def _condition_has_evidence(cond: Condition) -> bool:
     return False
 
 
-def validate_request_dict(data: dict[str, Any]) -> RegisterRequest | UpdateRequest:
+def validate_request_dict(
+    data: dict[str, Any], *, max_rule_depth: int | None = None
+) -> RegisterRequest | UpdateRequest:
     adapter = _PROGRESS_ADAPTER if data.get("protocol") == PROTOCOL_PROGRESS else _REQUEST_ADAPTER
-    return adapter.validate_python(data)
+    context = {"max_rule_depth": max_rule_depth} if max_rule_depth is not None else None
+    return adapter.validate_python(data, context=context)
 
 
 def _compact_errors(exc: ValidationError) -> str:
@@ -388,7 +462,9 @@ def _compact_errors(exc: ValidationError) -> str:
     return "; ".join(parts) or "invalid request"
 
 
-def parse_request_json(raw: bytes) -> tuple[RegisterRequest | UpdateRequest, dict[str, Any]]:
+def parse_request_json(
+    raw: bytes, *, max_rule_depth: int | None = None
+) -> tuple[RegisterRequest | UpdateRequest, dict[str, Any]]:
     try:
         data = json.loads(raw.decode("utf-8"))
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
@@ -401,7 +477,7 @@ def parse_request_json(raw: bytes) -> tuple[RegisterRequest | UpdateRequest, dic
             f"不支持的协议版本: {data.get('protocol')!r}（支持 {PROTOCOL_TASK}, {PROTOCOL_PROGRESS}）",
         )
     try:
-        model = validate_request_dict(data)
+        model = validate_request_dict(data, max_rule_depth=max_rule_depth)
     except ValidationError as exc:
         raise AtwError(SCHEMA_VALIDATION_FAILED, _compact_errors(exc)) from exc
     return model, data

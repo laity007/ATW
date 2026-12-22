@@ -381,7 +381,7 @@ class Repository:
         priority: int,
         now: datetime,
     ) -> bool:
-        dedupe = f"{task_id or 'service'}:{event_type}:{instance}"
+        dedupe = f"{task_id or 'service'}:{event_type}:{instance}:{channel}"
         cur = conn.execute(
             "INSERT OR IGNORE INTO notification_outbox(task_id, event_type, event_instance,"
             " dedupe_key, channel, payload_json, priority, status, attempts, next_attempt_at,"
@@ -531,23 +531,124 @@ class Repository:
         )
 
     # ---------------------------------------------------------------- retention
-    def purge_retention(self, days: int) -> dict[str, int]:
-        cutoff = dt_to_z(utc_now().replace(microsecond=0))
-        # Compute cutoff in SQLite-friendly form via Python for clarity.
+    def purge_retention(
+        self,
+        days: int,
+        *,
+        paths: Any | None = None,
+        checkpoint: bool = True,
+    ) -> dict[str, int]:
         from datetime import timedelta
+        from pathlib import Path
 
-        cutoff = dt_to_z(utc_now() - timedelta(days=days))
+        cutoff_dt = utc_now() - timedelta(days=days)
+        cutoff = dt_to_z(cutoff_dt)
+        cutoff_epoch = cutoff_dt.timestamp()
         result: dict[str, int] = {}
-        for name, sql in (
-            ("observations", "DELETE FROM observations WHERE ts < ?"),
-            ("events", "DELETE FROM events WHERE ts < ?"),
-            (
-                "outbox",
-                "DELETE FROM notification_outbox WHERE status='delivered' AND delivered_at < ?",
-            ),
-        ):
-            cur = self.db.execute(sql, (cutoff,))
-            result[name] = cur.rowcount
+        with self.db.transaction() as conn:
+            for name, sql in (
+                ("observations", "DELETE FROM observations WHERE ts < ?"),
+                ("events", "DELETE FROM events WHERE ts < ?"),
+                (
+                    "outbox",
+                    "DELETE FROM notification_outbox WHERE (status='delivered' AND delivered_at < ?)"
+                    " OR (status='failed' AND next_attempt_at < ?)",
+                ),
+            ):
+                params = (cutoff, cutoff) if name == "outbox" else (cutoff,)
+                cur = conn.execute(sql, params)
+                result[name] = cur.rowcount
+
+            expired_rows = conn.execute(
+                "SELECT task_id FROM tasks WHERE state IN (?,?,?,?) AND finalized_at IS NOT NULL"
+                " AND finalized_at < ?",
+                (*TERMINAL_STATES, cutoff),
+            ).fetchall()
+            expired_task_ids = [str(row["task_id"]) for row in expired_rows]
+            if expired_task_ids:
+                placeholders = ",".join("?" for _ in expired_task_ids)
+                cur_proc = conn.execute(
+                    f"DELETE FROM processes WHERE task_id IN ({placeholders})",
+                    tuple(expired_task_ids),
+                )
+                cur_rev = conn.execute(
+                    f"DELETE FROM task_revisions WHERE task_id IN ({placeholders})",
+                    tuple(expired_task_ids),
+                )
+                cur_tasks = conn.execute(
+                    f"DELETE FROM tasks WHERE task_id IN ({placeholders})",
+                    tuple(expired_task_ids),
+                )
+                result["processes"] = cur_proc.rowcount
+                result["task_revisions"] = cur_rev.rowcount
+                result["tasks"] = cur_tasks.rowcount
+            else:
+                result["processes"] = 0
+                result["task_revisions"] = 0
+                result["tasks"] = 0
+
+            cur_req = conn.execute(
+                "DELETE FROM requests WHERE processed_at < ?"
+                " AND task_id NOT IN (SELECT task_id FROM tasks WHERE state='MONITORING')",
+                (cutoff,),
+            )
+            result["requests"] = cur_req.rowcount
+
+            # Keep the most recent session row so recovery can always inspect last boot_id.
+            cur_sess = conn.execute(
+                "DELETE FROM service_sessions WHERE ended_at IS NOT NULL AND ended_at < ?"
+                " AND session_id NOT IN ("
+                "   SELECT session_id FROM service_sessions ORDER BY started_at DESC LIMIT 1"
+                " )",
+                (cutoff,),
+            )
+            result["sessions"] = cur_sess.rowcount
+
+            active_task_ids = {
+                str(row["task_id"])
+                for row in conn.execute("SELECT task_id FROM tasks WHERE state='MONITORING'")
+            }
+            active_request_ids = {
+                str(row["request_id"])
+                for row in conn.execute(
+                    "SELECT request_id FROM requests WHERE task_id IN ("
+                    "  SELECT task_id FROM tasks WHERE state='MONITORING'"
+                    ")"
+                )
+            }
+
+        if paths is not None:
+            files_removed = 0
+            for attr, protected_stems in (
+                ("accepted", active_request_ids),
+                ("rejected", set()),
+                ("archive", active_task_ids),
+                ("receipts", active_request_ids),
+            ):
+                directory = getattr(paths, attr, None)
+                if directory is None:
+                    continue
+                dir_path = Path(directory)
+                if not dir_path.is_dir():
+                    continue
+                for entry in dir_path.iterdir():
+                    try:
+                        if entry.suffix != ".json" or entry.is_symlink() or not entry.is_file():
+                            continue
+                        if entry.stem in protected_stems:
+                            continue
+                        if entry.stat().st_mtime < cutoff_epoch:
+                            entry.unlink()
+                            files_removed += 1
+                    except OSError:
+                        continue
+            result["files"] = files_removed
+
+        if checkpoint:
+            try:
+                self.db.checkpoint("PASSIVE")
+            except sqlite3.Error:
+                pass
         return result
 
     def counts(self) -> dict[str, Any]:

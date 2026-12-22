@@ -40,7 +40,6 @@ from atw.monitoring.progress import (
     sample_progress,
     write_report,
 )
-from atw.notifications.dingtalk import DingTalkNotifier
 from atw.notifications.factory import build_notifier
 from atw.notifications.templates import format_blocker, render_test_message
 from atw.service.lock import SingleInstanceLock
@@ -98,8 +97,10 @@ def _load_or_exit(json_mode: bool, create_dirs: bool = True) -> tuple[Config, At
         raise typer.Exit(2) from None
 
 
-def _repo(paths: AtwPaths) -> tuple[Repository, Database]:
-    db = Database(paths.db_file)
+def _repo(paths: AtwPaths) -> tuple[Repository | None, Database | None]:
+    if not paths.db_file.exists():
+        return None, None
+    db = Database(paths.db_file, read_only=True)
     db.connect()
     return Repository(db), db
 
@@ -146,13 +147,17 @@ def _main(
 @app.command("status")
 def status(json_output: bool = typer.Option(False, "--json")) -> None:
     """服务、任务与通知队列概览。"""
-    cfg, paths = _load_or_exit(json_output)
+    cfg, paths = _load_or_exit(json_output, create_dirs=False)
     repo, db = _repo(paths)
     try:
-        counts = repo.counts()
+        counts = (
+            repo.counts()
+            if repo is not None
+            else {"tasks": 0, "monitoring": 0, "requests": 0, "outbox": {}, "states": {}}
+        )
         running = _service_running(paths)
         boot = current_boot_identity()
-        last = repo.last_session()
+        last = repo.last_session() if repo is not None else None
         session = (
             {
                 "session_id": last["session_id"],
@@ -210,7 +215,8 @@ def status(json_output: bool = typer.Option(False, "--json")) -> None:
             typer.echo(f"错误: {exc}", err=True)
         raise typer.Exit(2) from None
     finally:
-        db.close()
+        if db is not None:
+            db.close()
 
 
 @app.command("list")
@@ -221,7 +227,7 @@ def list_tasks(
     json_output: bool = typer.Option(False, "--json"),
 ) -> None:
     """列出任务（只读）。"""
-    cfg, paths = _load_or_exit(json_output)
+    cfg, paths = _load_or_exit(json_output, create_dirs=False)
     valid = {"MONITORING", "SUCCESS", "FAILED", "UNKNOWN", "INTERRUPTED"}
     if state_filter and state_filter.upper() not in valid:
         if json_output:
@@ -236,7 +242,11 @@ def list_tasks(
         raise typer.Exit(2)
     repo, db = _repo(paths)
     try:
-        records = repo.list_tasks(state_filter.upper() if state_filter else None)
+        records = (
+            repo.list_tasks(state_filter.upper() if state_filter else None)
+            if repo is not None
+            else []
+        )
         data = [_task_summary(record) for record in records]
         if json_output:
             _emit_json({"protocol": "atw.tasks.v1", "tasks": data, "count": len(data)})
@@ -249,7 +259,8 @@ def list_tasks(
                 f"{item['state']:<11} {item['task_id']:<28} rev={item['revision']} {item['name']}"
             )
     finally:
-        db.close()
+        if db is not None:
+            db.close()
 
 
 @app.command("show")
@@ -257,10 +268,10 @@ def show(
     task_id: str = typer.Argument(...), json_output: bool = typer.Option(False, "--json")
 ) -> None:
     """显示单个任务详情、版本、事件与进程。"""
-    cfg, paths = _load_or_exit(json_output)
+    cfg, paths = _load_or_exit(json_output, create_dirs=False)
     repo, db = _repo(paths)
     try:
-        record = repo.get_task(task_id)
+        record = repo.get_task(task_id) if repo is not None else None
         if record is None:
             message = {"code": "TASK_NOT_FOUND", "message": f"任务不存在: {task_id}"}
             if json_output:
@@ -268,6 +279,7 @@ def show(
             else:
                 typer.echo(message["message"], err=True)
             raise typer.Exit(1)
+        assert repo is not None
         revisions = [
             {
                 "revision": row["revision"],
@@ -325,8 +337,8 @@ def show(
                 typer.echo(f"判断证据: {record.finalize_evidence}")
         if record.evidence:
             typer.echo(f"运行目录: {record.evidence.run_directory}")
-            if record.evidence.log:
-                typer.echo(f"日志: {record.evidence.log.path}")
+            for spec in record.evidence.all_logs():
+                typer.echo(f"日志: {spec.path}")
             for path in record.evidence.result_files:
                 typer.echo(f"结果: {path}")
         typer.echo("进程:")
@@ -343,7 +355,8 @@ def show(
             for event in events[:10]:
                 typer.echo(f"  {event['ts']} {event['event_type']} {event['event_instance']}")
     finally:
-        db.close()
+        if db is not None:
+            db.close()
 
 
 @app.command("history")
@@ -352,10 +365,10 @@ def history(
     json_output: bool = typer.Option(False, "--json"),
 ) -> None:
     """历史终态任务。"""
-    cfg, paths = _load_or_exit(json_output)
+    cfg, paths = _load_or_exit(json_output, create_dirs=False)
     repo, db = _repo(paths)
     try:
-        records = repo.history(limit)
+        records = repo.history(limit) if repo is not None else []
         data = [_task_summary(record) for record in records]
         if json_output:
             _emit_json({"protocol": "atw.history.v1", "tasks": data, "count": len(data)})
@@ -369,7 +382,8 @@ def history(
                 f"{item['task_id']:<28} {item['name']}"
             )
     finally:
-        db.close()
+        if db is not None:
+            db.close()
 
 
 @app.command("validate")
@@ -388,7 +402,7 @@ def validate(
             typer.echo(f"读取失败: {exc}", err=True)
         raise typer.Exit(1) from None
     try:
-        model, data = parse_request_json(raw)
+        model, data = parse_request_json(raw, max_rule_depth=cfg.max_rule_depth)
     except AtwError as exc:
         if json_output:
             _emit_json({"valid": False, "error": exc.as_dict()})
@@ -410,6 +424,11 @@ def validate(
                 validate_read_path(value, roots, field=field_name, expect_directory=is_dir)
             except AtwError as exc:
                 path_errors.append(f"{field_name}: {exc.message}")
+        for index, spec in enumerate(evidence.logs):
+            try:
+                validate_read_path(spec.path, roots, field=f"logs[{index}].path")
+            except AtwError as exc:
+                path_errors.append(f"logs[{index}].path: {exc.message}")
         for index, value in enumerate(evidence.result_files):
             try:
                 validate_read_path(value, roots, field=f"result_files[{index}]")
@@ -447,20 +466,21 @@ def receipt(
     json_output: bool = typer.Option(False, "--json"),
 ) -> None:
     """查询回执；--wait 秒内轮询。rejected 退出码 1，超时退出码 2。"""
-    cfg, paths = _load_or_exit(json_output)
+    cfg, paths = _load_or_exit(json_output, create_dirs=False)
     store = ReceiptStore(paths.receipts)
     data = store.wait(request_id, wait) if wait > 0 else store.read(request_id)
     try:
         repo, db = _repo(paths)
         try:
-            row = repo.get_request(request_id)
+            row = repo.get_request(request_id) if repo is not None else None
             if row is not None:
                 canonical = Receipt.model_validate_json(row["receipt_json"])
                 if data != canonical.to_json_dict():
                     data = canonical.to_json_dict()
                     store.write(canonical)
         finally:
-            db.close()
+            if db is not None:
+                db.close()
     except (sqlite3.Error, ValueError, OSError):
         pass
     if data is None:
@@ -535,12 +555,13 @@ def submit(
     request_id = None
     try:
         raw = read_request(file, cfg.max_json_bytes)
-        request_id = parse_request_json(raw)[0].request_id
+        request_id = parse_request_json(raw, max_rule_depth=cfg.max_rule_depth)[0].request_id
         repo, db = _repo(paths)
         try:
             result = submit_request(raw, cfg, paths, repo, wait)
         finally:
-            db.close()
+            if db is not None:
+                db.close()
     except (AtwError, OSError, ValueError, sqlite3.Error) as exc:
         _submission_error(exc, json_output, request_id)
         return
@@ -593,7 +614,7 @@ def handoff(
         stored = None
         if request_out and request_out.exists():
             saved = read_request(request_out, cfg.max_json_bytes)
-            _, stored = parse_request_json(saved)
+            _, stored = parse_request_json(saved, max_rule_depth=cfg.max_rule_depth)
         request_id = request_id or (stored["request_id"] if stored else f"req-{uuid4().hex}")
         monitor = ProcessMonitor(create_time_tolerance=cfg.process_create_time_tolerance_seconds)
         description = f"进度未知：{progress_unknown}" if progress_unknown else ""
@@ -666,7 +687,7 @@ def handoff(
         raw = json_dumps(request).encode("utf-8")
         if len(raw) > cfg.max_json_bytes:
             raise AtwError(FILE_TOO_LARGE, "请求超过服务配置的字节限制")
-        model, data = parse_request_json(raw)
+        model, data = parse_request_json(raw, max_rule_depth=cfg.max_rule_depth)
         if stored and request_content_hash(stored) != request_content_hash(data):
             raise AtwError(REQUEST_CONFLICT, "参数与保存的原请求不同")
         if dry_run:
@@ -685,7 +706,8 @@ def handoff(
         try:
             response = submit_request(saved or raw, cfg, paths, repo, wait)
         finally:
-            db.close()
+            if db is not None:
+                db.close()
         if response.status == "accepted":
             bound = response.bound_process
             if (
@@ -758,18 +780,22 @@ def doctor(json_output: bool = typer.Option(False, "--json")) -> None:
 @app.command("notify")
 def notify_test(
     json_output: bool = typer.Option(False, "--json"),
+    channel: str | None = typer.Option(None, "--channel", help="测试指定命名通道（config.yaml 中的 notification.channels）"),
     target: str = typer.Argument("test"),
 ) -> None:
-    """发送一条测试消息（mock 或真实钉钉），不接触计算进程。"""
+    """发送一条测试消息（mock / 钉钉 / 飞书 / 企微 / Slack / Webhook / SMTP），不接触计算进程。"""
     if target != "test":
         typer.echo("仅支持: atw notify test", err=True)
         raise typer.Exit(2)
     cfg, paths = _load_or_exit(json_output)
     notifier = None
     try:
-        notifier = build_notifier(cfg, paths.mock_notifications_file)
+        notifier = build_notifier(cfg, paths.mock_notifications_file, channel_name=channel)
+        keyword = cfg.notification.keyword_for(notifier.channel)
         message = render_test_message(
-            node_label=cfg.node_label or cfg.instance_id, provider=notifier.channel
+            node_label=cfg.node_label or cfg.instance_id,
+            provider=notifier.channel,
+            keyword=keyword,
         )
         result = notifier.send(message)
         payload = {
@@ -778,9 +804,7 @@ def notify_test(
             "title": message.title,
             "error": result.error,
             "error_code": result.error_code,
-            "route": result.route or (
-                notifier.route if isinstance(notifier, DingTalkNotifier) else "local"
-            ),
+            "route": result.route or getattr(notifier, "route", "local"),
         }
         if json_output:
             _emit_json(payload)
@@ -808,19 +832,19 @@ def notifications(
     json_output: bool = typer.Option(False, "--json"),
 ) -> None:
     """通知队列状态与最近消息（不含密钥）。"""
-    cfg, paths = _load_or_exit(json_output)
+    cfg, paths = _load_or_exit(json_output, create_dirs=False)
     repo, db = _repo(paths)
     try:
-        counts = repo.outbox_counts()
-        session = repo.last_session()
-        route_raw = repo.get_state("notification_route")
+        counts = repo.outbox_counts() if repo is not None else {}
+        session = repo.last_session() if repo is not None else None
+        route_raw = repo.get_state("notification_route") if repo is not None else None
         service_route = json.loads(route_raw) if route_raw and session else None
         if service_route and service_route["session_id"] == session["session_id"]:
             service_route.update(started_at=session["started_at"], ended_at=session["ended_at"])
         else:
             service_route = None
         recent = []
-        for row in repo.recent_notifications(limit):
+        for row in (repo.recent_notifications(limit) if repo is not None else []):
             try:
                 payload = json.loads(row["payload_json"])
             except ValueError:
@@ -888,7 +912,8 @@ def notifications(
             if retry := item["next_attempt_at"]:
                 typer.echo(f"  下次可重试: {retry}")
     finally:
-        db.close()
+        if db is not None:
+            db.close()
 
 
 @app.command("service")

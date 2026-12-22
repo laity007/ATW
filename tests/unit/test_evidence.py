@@ -157,3 +157,125 @@ def test_log_age_and_not_updated(tmp_path: Path) -> None:
     assert snap.log.fresh
     assert snap.log.mtime is not None
     assert time.time() - snap.log.mtime >= age - 5
+    assert snap.log.age_seconds is not None
+    assert snap.log.age_seconds >= age - 5
+
+
+def test_log_custom_encoding_and_multibyte_chunk_boundary(tmp_path: Path) -> None:
+    run = tmp_path / "run"
+    run.mkdir()
+    log = run / "gbk.log"
+    # Build a GBK log whose Chinese marker crosses a 1024-byte chunk boundary.
+    prefix = ("A" * 1023).encode("gbk")
+    marker_text = "仿真完成成功"
+    payload = prefix + marker_text.encode("gbk") + b"\n"
+    log.write_bytes(payload[:1024])  # splits the first 2-byte GBK char right at 1024
+
+    record = make_record(
+        run,
+        rules={"success": {"all": [{"kind": "log_contains", "value": marker_text}]}},
+    )
+    record.evidence = Evidence(
+        run_directory=str(run),
+        log=LogSpec(path=str(log), encoding="gbk"),
+        result_files=[],
+    )
+    monitor = EvidenceMonitor(roots=[tmp_path], max_scan_bytes=4096, chunk_bytes=1024)
+    snap1, runtime = monitor.refresh(record, record.runtime)
+    assert snap1.log.fresh
+    assert marker_text not in snap1.log.matched
+
+    # Append remaining bytes (second half of split GBK char + rest of marker).
+    with open(log, "ab") as fh:
+        fh.write(payload[1024:])
+    snap2, _ = monitor.refresh(record, runtime)
+    assert marker_text in snap2.log.matched
+
+
+def test_high_throughput_log_catchup_in_single_tick_and_on_exit(tmp_path: Path) -> None:
+    run = tmp_path / "run"
+    run.mkdir()
+    log = run / "burst.log"
+    log.write_text("init\n", encoding="utf-8")
+    record = make_record(run)
+    record.evidence = Evidence(
+        run_directory=str(run),
+        log=LogSpec(path=str(log), encoding="utf-8"),
+        result_files=[],
+    )
+    # chunk_bytes=1024, max_scan_bytes=4096 -> normal tick drains up to 4096B (4 chunks).
+    monitor = EvidenceMonitor(roots=[tmp_path], max_scan_bytes=4096, chunk_bytes=1024)
+    _, runtime = monitor.refresh(record, record.runtime)
+
+    # Append 3000B (> 1 chunk, <= max_scan_bytes): caught in a single tick.
+    with open(log, "a", encoding="utf-8") as fh:
+        fh.write("x" * 2900 + "\nSimulation completed\n")
+    snap, runtime = monitor.refresh(record, runtime)
+    assert "Simulation completed" in snap.log.matched
+
+    # Now append 12 KiB (> max_scan_bytes=4096) with a new marker and test tree_exited drain.
+    record2 = make_record(
+        run,
+        rules={"success": {"all": [{"kind": "log_contains", "value": "FINAL_MARKER"}]}},
+    )
+    record2.evidence = Evidence(
+        run_directory=str(run),
+        log=LogSpec(path=str(log), encoding="utf-8"),
+        result_files=[],
+    )
+    _, runtime2 = monitor.refresh(record2, {})
+    with open(log, "a", encoding="utf-8") as fh:
+        fh.write("y" * 12000 + "\nFINAL_MARKER\n")
+    snap_exit, _ = monitor.refresh(record2, runtime2, tree_exited=True)
+    assert "FINAL_MARKER" in snap_exit.log.matched
+
+
+def test_multi_log_and_controlled_regex_matching(tmp_path: Path) -> None:
+    run = tmp_path / "run"
+    run.mkdir()
+    stdout_log = run / "stdout.log"
+    stderr_log = run / "stderr.log"
+    stdout_log.write_text("epoch 1 loss=0.42\n", encoding="utf-8")
+    stderr_log.write_text("init ok\n", encoding="utf-8")
+
+    record = make_record(
+        run,
+        rules={
+            "success": {
+                "all": [
+                    {"kind": "log_matches_regex", "pattern": r"epoch\s+10\s+done"},
+                ]
+            },
+            "failure": {
+                "any": [
+                    {
+                        "kind": "log_matches_regex",
+                        "pattern": r"loss=(nan|inf)",
+                        "path": str(stderr_log),
+                    },
+                    {"kind": "log_contains", "value": "FATAL", "path": str(stderr_log)},
+                ]
+            },
+        },
+    )
+    record.evidence = Evidence(
+        run_directory=str(run),
+        log=LogSpec(path=str(stdout_log)),
+        logs=[LogSpec(path=str(stderr_log))],
+        result_files=[],
+    )
+    monitor = EvidenceMonitor(roots=[tmp_path])
+    snap1, runtime = monitor.refresh(record, {})
+    assert snap1.log_matches_regex(r"epoch\s+10\s+done") is False
+    assert snap1.log_matches_regex(r"loss=(nan|inf)", path=str(stderr_log)) is False
+    assert snap1.latest_log_mtime() is not None
+
+    with open(stderr_log, "a", encoding="utf-8") as fh:
+        fh.write("step=20 loss=nan\n")
+    with open(stdout_log, "a", encoding="utf-8") as fh:
+        fh.write("epoch 10 done\n")
+    snap2, runtime = monitor.refresh(record, runtime)
+    assert snap2.log_matches_regex(r"epoch\s+10\s+done") is True
+    assert snap2.log_matches_regex(r"loss=(nan|inf)", path=str(stderr_log)) is True
+    # Targeted path rule should not match stdout if only written to stderr.
+    assert snap2.log_matches_regex(r"loss=(nan|inf)", path=str(stdout_log)) is False

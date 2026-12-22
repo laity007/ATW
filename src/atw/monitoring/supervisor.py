@@ -52,6 +52,7 @@ class Supervisor:
         gpu_monitor: GpuMonitor,
         *,
         channel: str,
+        default_channels: list[str] | None = None,
         clock: Callable[[], datetime] = utc_now,
     ):
         self.cfg = cfg
@@ -62,24 +63,32 @@ class Supervisor:
         self.evidence = evidence_monitor
         self.gpu = gpu_monitor
         self.channel = channel
+        self.default_channels = list(default_channels) if default_channels else [channel]
         self.clock = clock
         self.node_label = cfg.node_label or cfg.instance_id
         self.roots = resolve_allowed_roots(cfg)
+        self._hydrated_timers: set[str] = set()
 
     # ------------------------------------------------------------------- ticks
     def tick(self) -> int:
         now = ensure_utc(self.clock())
         tasks = self.repo.monitoring_tasks()
         if not tasks:
+            self.processes.prune(set())
             return 0
         gpu_snapshot = self._sample_gpu(tasks)
         processed = 0
+        all_alive: set[ProcessIdentity] = set()
+        had_error = False
         for record in tasks:
             try:
-                self._process_task(record, now, gpu_snapshot)
+                self._process_task(record, now, gpu_snapshot, alive_out=all_alive)
                 processed += 1
             except Exception:
+                had_error = True
                 logger.exception("监督任务失败 task_id=%s（下个周期重试）", record.task_id)
+        if not had_error:
+            self.processes.prune(all_alive)
         return processed
 
     def _sample_gpu(self, tasks: list[TaskRecord]) -> GpuSnapshot | None:
@@ -97,6 +106,7 @@ class Supervisor:
         gpu_snapshot: GpuSnapshot | None,
         *,
         recovering: bool = False,
+        alive_out: set[ProcessIdentity] | None = None,
     ) -> bool:
         known_rows = self.repo.list_processes(record.task_id)
         root_identity = self._root_identity(record, known_rows)
@@ -108,7 +118,9 @@ class Supervisor:
         if root_identity is not None and root_identity not in known:
             known.append(root_identity)
         snap = self.processes.snapshot(record.target, known, root_identity)
-        evidence_snap, runtime = self.evidence.refresh(record, record.runtime)
+        evidence_snap, runtime = self.evidence.refresh(
+            record, record.runtime, now=now, tree_exited=snap.tree_exited
+        )
         work = runtime.get(PROGRESS_KEY)
         if work and record.evidence:
             work["sample"] = sample_progress(
@@ -124,9 +136,14 @@ class Supervisor:
         rules_hash = _rules_hash(record.rules)
         if runtime.get("rules_hash") != rules_hash:
             self.engine.reset_task(record.task_id)
+            self._hydrated_timers.add(record.task_id)
             runtime["rules_hash"] = rules_hash
             runtime["warnings"] = {}
+            runtime["rule_timers"] = {}
             runtime["max_runtime_alerted"] = False
+        elif record.task_id not in self._hydrated_timers:
+            self.engine.load_task_timers(record.task_id, runtime.get("rule_timers"))
+            self._hydrated_timers.add(record.task_id)
 
         alive_pids = {m.identity.pid for m in snap.members}
         gpu_metrics = (
@@ -196,6 +213,21 @@ class Supervisor:
             self._collect_progress(
                 record, runtime, notification_payloads, now, elapsed, snap, gpu_metrics
             )
+            runtime["rule_timers"] = self.engine.export_task_timers(record.task_id)
+        else:
+            runtime["rule_timers"] = {}
+
+        full_obs = self._should_write_full_observation(
+            runtime=runtime,
+            snap=snap,
+            evidence_snap=evidence_snap,
+            task_gpu=task_gpu,
+            success_truth=success.truth,
+            failure_truth=failure.truth,
+            has_events=bool(notification_payloads),
+            terminal=terminal_state is not None,
+            recovering=recovering,
+        )
 
         with self.repo.db.transaction() as conn:
             self._persist_processes(conn, record, snap, known_rows, now)
@@ -205,9 +237,9 @@ class Supervisor:
                 ts=now,
                 cpu_percent=snap.cpu_percent,
                 memory_rss=snap.memory_rss,
-                gpu=task_gpu,
+                gpu=task_gpu if full_obs else None,
                 process_alive=snap.tree_alive,
-                details=observation_details,
+                details=observation_details if full_obs else None,
             )
             if terminal_state is not None:
                 if conflict:
@@ -286,6 +318,8 @@ class Supervisor:
 
         if terminal_state is not None:
             self._archive(record.task_id)
+        elif alive_out is not None:
+            alive_out.update(m.identity for m in snap.members)
         return terminal_state is not None
 
     # ------------------------------------------------------------- decisions
@@ -488,7 +522,13 @@ class Supervisor:
         payload = item["payload"]
         message = None
         try:
-            message = render_event(event_type, record, payload, node_label=self.node_label)
+            message = render_event(
+                event_type,
+                record,
+                payload,
+                node_label=self.node_label,
+                keyword=self.cfg.notification.keyword,
+            )
         except Exception:
             logger.exception("通知模板渲染失败 task_id=%s event=%s", record.task_id, event_type)
         event_payload = {"title": message.title, "text": message.text} if message else payload
@@ -505,18 +545,39 @@ class Supervisor:
         enabled = True
         if event_type == "WARNING":
             enabled = record.notifications.on_warning
-        if enabled and message is not None:
-            self.repo.enqueue_notification(
-                conn,
-                task_id=record.task_id,
-                event_type=event_type,
-                instance=item["instance"],
-                channel=self.channel,
-                title=message.title,
-                text=message.text,
-                priority=int(item.get("priority", 5)),
-                now=now,
-            )
+        if enabled:
+            for ch in record.notifications.target_channels(event_type, self.default_channels):
+                ch_keyword = self.cfg.notification.keyword_for(ch)
+                ch_msg = message
+                if ch_keyword != self.cfg.notification.keyword or ch_msg is None:
+                    try:
+                        ch_msg = render_event(
+                            event_type,
+                            record,
+                            payload,
+                            node_label=self.node_label,
+                            keyword=ch_keyword,
+                        )
+                    except Exception:
+                        logger.exception(
+                            "通知模板渲染失败 task_id=%s event=%s channel=%s",
+                            record.task_id,
+                            event_type,
+                            ch,
+                        )
+                        ch_msg = None
+                if ch_msg is not None:
+                    self.repo.enqueue_notification(
+                        conn,
+                        task_id=record.task_id,
+                        event_type=event_type,
+                        instance=item["instance"],
+                        channel=ch,
+                        title=ch_msg.title,
+                        text=ch_msg.text,
+                        priority=int(item.get("priority", 5)),
+                        now=now,
+                    )
 
     def _finalize(
         self,
@@ -540,11 +601,20 @@ class Supervisor:
         )
         if not ok:
             return False
+        self.engine.reset_task(record.task_id)
+        self._hydrated_timers.discard(record.task_id)
         instance = f"final:{int(now.timestamp() * 1000)}"
         message = None
-        if self._notify_enabled(record.notifications, state):
+        notify_enabled = self._notify_enabled(record.notifications, state)
+        if notify_enabled:
             try:
-                message = render_event(state, record, payload, node_label=self.node_label)
+                message = render_event(
+                    state,
+                    record,
+                    payload,
+                    node_label=self.node_label,
+                    keyword=self.cfg.notification.keyword,
+                )
             except Exception:
                 logger.exception("终态通知渲染失败 task_id=%s", record.task_id)
         event_payload = {"title": message.title, "text": message.text} if message else payload
@@ -556,18 +626,36 @@ class Supervisor:
             payload=event_payload,
             now=now,
         )
-        if message is not None:
-            self.repo.enqueue_notification(
-                conn,
-                task_id=record.task_id,
-                event_type=state,
-                instance=instance,
-                channel=self.channel,
-                title=message.title,
-                text=message.text,
-                priority=0,
-                now=now,
-            )
+        if notify_enabled:
+            for ch in record.notifications.target_channels(state, self.default_channels):
+                ch_keyword = self.cfg.notification.keyword_for(ch)
+                ch_msg = message
+                if ch_keyword != self.cfg.notification.keyword or ch_msg is None:
+                    try:
+                        ch_msg = render_event(
+                            state,
+                            record,
+                            payload,
+                            node_label=self.node_label,
+                            keyword=ch_keyword,
+                        )
+                    except Exception:
+                        logger.exception(
+                            "终态通知渲染失败 task_id=%s channel=%s", record.task_id, ch
+                        )
+                        ch_msg = None
+                if ch_msg is not None:
+                    self.repo.enqueue_notification(
+                        conn,
+                        task_id=record.task_id,
+                        event_type=state,
+                        instance=instance,
+                        channel=ch,
+                        title=ch_msg.title,
+                        text=ch_msg.text,
+                        priority=0,
+                        now=now,
+                    )
         logger.info(
             "finalized task=%s state=%s reason=%s duration=%s",
             record.task_id,
@@ -690,6 +778,7 @@ class Supervisor:
             task_count=len(task_ids),
             task_ids=task_ids,
             recovered_at=now.isoformat(),
+            keyword=self.cfg.notification.keyword,
         )
         with self.repo.db.transaction() as conn:
             inserted = self.repo.record_event(
@@ -701,17 +790,30 @@ class Supervisor:
                 now=now,
             )
             if inserted:
-                self.repo.enqueue_notification(
-                    conn,
-                    task_id=None,
-                    event_type="SERVICE_RECOVERED",
-                    instance=instance,
-                    channel=self.channel,
-                    title=message.title,
-                    text=message.text,
-                    priority=0,
-                    now=now,
-                )
+                for ch in self.default_channels:
+                    ch_kw = self.cfg.notification.keyword_for(ch)
+                    ch_msg = (
+                        message
+                        if ch_kw == self.cfg.notification.keyword
+                        else render_service_recovered(
+                            node_label=self.node_label,
+                            task_count=len(task_ids),
+                            task_ids=task_ids,
+                            recovered_at=now.isoformat(),
+                            keyword=ch_kw,
+                        )
+                    )
+                    self.repo.enqueue_notification(
+                        conn,
+                        task_id=None,
+                        event_type="SERVICE_RECOVERED",
+                        instance=instance,
+                        channel=ch,
+                        title=ch_msg.title,
+                        text=ch_msg.text,
+                        priority=0,
+                        now=now,
+                    )
 
     # ------------------------------------------------------------ daily health
     def maybe_daily_health(self, session_started_at: datetime | None) -> bool:
@@ -728,16 +830,21 @@ class Supervisor:
         from datetime import timedelta
 
         stats = self.repo.finalized_counts_since(self.clock() - timedelta(hours=24))
+        monitoring_count = len(self.repo.monitoring_tasks())
+        outbox_counts = self.repo.outbox_counts()
+        gpu_cap = self.gpu.capability()
+        uptime_secs = (
+            (self.clock() - session_started_at).total_seconds() if session_started_at else None
+        )
         message = render_daily_health(
             node_label=self.node_label,
             date_text=date_text,
-            monitoring=len(self.repo.monitoring_tasks()),
+            monitoring=monitoring_count,
             stats=stats,
-            outbox=self.repo.outbox_counts(),
-            gpu=self.gpu.capability(),
-            uptime_seconds=(
-                (self.clock() - session_started_at).total_seconds() if session_started_at else None
-            ),
+            outbox=outbox_counts,
+            gpu=gpu_cap,
+            uptime_seconds=uptime_secs,
+            keyword=self.cfg.notification.keyword,
         )
         with self.repo.db.transaction() as conn:
             inserted = self.repo.record_event(
@@ -750,20 +857,103 @@ class Supervisor:
             )
             if not inserted:
                 return False
-            self.repo.enqueue_notification(
-                conn,
-                task_id=None,
-                event_type="DAILY_HEALTH",
-                instance=date_text,
-                channel=self.channel,
-                title=message.title,
-                text=message.text,
-                priority=6,
-                now=self.clock(),
-            )
+            for ch in self.default_channels:
+                ch_kw = self.cfg.notification.keyword_for(ch)
+                ch_msg = (
+                    message
+                    if ch_kw == self.cfg.notification.keyword
+                    else render_daily_health(
+                        node_label=self.node_label,
+                        date_text=date_text,
+                        monitoring=monitoring_count,
+                        stats=stats,
+                        outbox=outbox_counts,
+                        gpu=gpu_cap,
+                        uptime_seconds=uptime_secs,
+                        keyword=ch_kw,
+                    )
+                )
+                self.repo.enqueue_notification(
+                    conn,
+                    task_id=None,
+                    event_type="DAILY_HEALTH",
+                    instance=date_text,
+                    channel=ch,
+                    title=ch_msg.title,
+                    text=ch_msg.text,
+                    priority=6,
+                    now=self.clock(),
+                )
         return True
 
     # ---------------------------------------------------------------- helpers
+    def _should_write_full_observation(
+        self,
+        *,
+        runtime: dict[str, Any],
+        snap: ProcessSnapshot,
+        evidence_snap: Any,
+        task_gpu: dict[str, Any],
+        success_truth: str,
+        failure_truth: str,
+        has_events: bool,
+        terminal: bool,
+        recovering: bool,
+    ) -> bool:
+        obs = runtime.get("_obs_state")
+        if not isinstance(obs, dict):
+            obs = {}
+        ticks_since_full = int(obs.get("ticks_since_full") or 0) + 1
+        matched_lit, matched_re = evidence_snap.all_matched()
+        signature = {
+            "alive": snap.tree_alive,
+            "root_alive": snap.root_alive,
+            "pids": sorted(m.identity.pid for m in snap.members),
+            "success": success_truth,
+            "failure": failure_truth,
+            "matched": matched_lit,
+            "matched_regex": matched_re,
+            "gpu_mem": task_gpu.get("memory_mb"),
+            "gpu_util": task_gpu.get("utilization_percent"),
+        }
+        full = (
+            not obs
+            or terminal
+            or recovering
+            or has_events
+            or ticks_since_full >= self.cfg.observation_full_interval_ticks
+            or obs.get("sig") != signature
+        )
+        if not full:
+            prev_cpu = obs.get("cpu")
+            if (snap.cpu_percent is None) != (prev_cpu is None):
+                full = True
+            elif (
+                snap.cpu_percent is not None
+                and prev_cpu is not None
+                and abs(snap.cpu_percent - float(prev_cpu)) >= self.cfg.observation_cpu_delta_percent
+            ):
+                full = True
+        if not full:
+            prev_rss = obs.get("rss")
+            if (snap.memory_rss is None) != (prev_rss is None):
+                full = True
+            elif snap.memory_rss is not None and prev_rss is not None:
+                base = max(1, int(prev_rss))
+                if abs(snap.memory_rss - base) / base >= self.cfg.observation_rss_delta_ratio:
+                    full = True
+        if full:
+            runtime["_obs_state"] = {
+                "ticks_since_full": 0,
+                "sig": signature,
+                "cpu": snap.cpu_percent,
+                "rss": snap.memory_rss,
+            }
+        else:
+            obs["ticks_since_full"] = ticks_since_full
+            runtime["_obs_state"] = obs
+        return full
+
     def _root_identity(self, record: TaskRecord, rows: list[sqlite3.Row]) -> ProcessIdentity | None:
         roots = [r for r in rows if r["role"] == "root"]
         if roots:

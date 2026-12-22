@@ -168,11 +168,13 @@ class Database:
     """A single-process service connection plus cross-process WAL readers.
 
     A service-wide file lock (see ``atw.service.lock``) guarantees a single
-    writer.  CLI processes open the same database read-only in practice.
+    writer.  CLI processes should open the database with ``read_only=True`` so
+    they never contend for WAL write/checkpoint locks with the running service.
     """
 
-    def __init__(self, path: Path):
+    def __init__(self, path: Path, *, read_only: bool = False):
         self.path = Path(path)
+        self.read_only = read_only
         self._lock = threading.RLock()
         self._conn: sqlite3.Connection | None = None
 
@@ -180,6 +182,20 @@ class Database:
         with self._lock:
             if self._conn is not None:
                 return self._conn
+            if self.read_only:
+                uri = f"{self.path.resolve().as_uri()}?mode=ro"
+                conn = sqlite3.connect(
+                    uri,
+                    uri=True,
+                    timeout=30.0,
+                    isolation_level=None,
+                    check_same_thread=False,
+                )
+                conn.row_factory = sqlite3.Row
+                conn.execute("PRAGMA busy_timeout=10000")
+                conn.execute("PRAGMA query_only=ON")
+                self._conn = conn
+                return conn
             secure_mkdir(self.path.parent)
             conn = sqlite3.connect(
                 str(self.path),
@@ -227,6 +243,8 @@ class Database:
 
     @contextmanager
     def transaction(self) -> Iterator[sqlite3.Connection]:
+        if self.read_only:
+            raise sqlite3.OperationalError("database is open in read-only mode")
         with self._lock:
             conn = self.connect()
             conn.execute("BEGIN IMMEDIATE")
@@ -253,13 +271,26 @@ class Database:
         with self._lock:
             return list(self.conn.execute(sql, params).fetchall())
 
+    def checkpoint(self, mode: str = "PASSIVE") -> tuple[int, int, int] | None:
+        if self.read_only:
+            return None
+        mode_upper = mode.upper()
+        if mode_upper not in {"PASSIVE", "FULL", "RESTART", "TRUNCATE"}:
+            raise ValueError(f"unsupported WAL checkpoint mode: {mode}")
+        with self._lock:
+            row = self.conn.execute(f"PRAGMA wal_checkpoint({mode_upper})").fetchone()
+            if row is None:
+                return None
+            return (int(row[0]), int(row[1]), int(row[2]))
+
     def close(self) -> None:
         with self._lock:
             if self._conn is not None:
-                try:
-                    self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-                except sqlite3.Error:
-                    pass
+                if not self.read_only:
+                    try:
+                        self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                    except sqlite3.Error:
+                        pass
                 self._conn.close()
                 self._conn = None
 

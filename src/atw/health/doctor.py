@@ -95,20 +95,32 @@ def run_doctor(cfg: Config, paths: AtwPaths) -> dict[str, Any]:
 
     db_ok = False
     db_detail = "未检查"
-    try:
-        db = Database(paths.db_file)
-        db.connect()
-        integrity = db.integrity_check()
-        repo = Repository(db)
-        counts = repo.counts()
-        db_detail = (
-            f"integrity={integrity}, tasks={counts['tasks']}, monitoring={counts['monitoring']}"
-        )
-        db_ok = integrity == "ok"
-        db.close()
-    except Exception as exc:
-        db_detail = f"数据库错误: {type(exc).__name__}: {exc}"
-    checks.append(_check("database", "PASS" if db_ok else "FAIL", db_detail))
+    last = None
+    last_session_error: str | None = None
+    if not paths.db_file.exists():
+        checks.append(_check("database", "WARN", "数据库尚未初始化（首次启动服务时创建）"))
+    else:
+        db = None
+        try:
+            db = Database(paths.db_file, read_only=True)
+            db.connect()
+            integrity = db.integrity_check()
+            repo = Repository(db)
+            counts = repo.counts()
+            db_detail = (
+                f"integrity={integrity}, tasks={counts['tasks']}, monitoring={counts['monitoring']}"
+            )
+            db_ok = integrity == "ok"
+            try:
+                last = repo.last_session()
+            except Exception as exc:
+                last_session_error = f"读取失败: {type(exc).__name__}"
+        except Exception as exc:
+            db_detail = f"数据库错误: {type(exc).__name__}: {exc}"
+        finally:
+            if db is not None:
+                db.close()
+        checks.append(_check("database", "PASS" if db_ok else "FAIL", db_detail))
 
     try:
         running = _service_running(paths)
@@ -169,24 +181,19 @@ def run_doctor(cfg: Config, paths: AtwPaths) -> dict[str, Any]:
             f"confidence={boot.confidence}, detail={boot.detail}",
         )
     )
-    try:
-        db2 = Database(paths.db_file)
-        db2.connect()
-        last = Repository(db2).last_session()
-        db2.close()
-        if last:
-            checks.append(
-                _check(
-                    "last_session",
-                    "PASS",
-                    f"id={last['session_id']}, started={last['started_at']}, "
-                    f"ended={last['ended_at']}, clean={last['clean_shutdown']}",
-                )
+    if last_session_error:
+        checks.append(_check("last_session", "WARN", last_session_error))
+    elif last:
+        checks.append(
+            _check(
+                "last_session",
+                "PASS",
+                f"id={last['session_id']}, started={last['started_at']}, "
+                f"ended={last['ended_at']}, clean={last['clean_shutdown']}",
             )
-        else:
-            checks.append(_check("last_session", "WARN", "尚无服务会话（首次安装）"))
-    except Exception as exc:
-        checks.append(_check("last_session", "WARN", f"读取失败: {type(exc).__name__}"))
+        )
+    else:
+        checks.append(_check("last_session", "WARN", "尚无服务会话（首次安装）"))
 
     if os.name != "nt":
         try:

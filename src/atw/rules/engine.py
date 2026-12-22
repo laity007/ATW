@@ -71,7 +71,7 @@ def condition_has_positive_evidence(cond: Condition | None) -> bool:
     """
     if cond is None:
         return False
-    if cond.kind in {"log_contains", "file_exists_fresh", "file_size_above"}:
+    if cond.kind in {"log_contains", "log_matches_regex", "file_exists_fresh", "file_size_above"}:
         return True
     for child in (cond.all or []) + (cond.any or []):
         if condition_has_positive_evidence(child):
@@ -86,6 +86,29 @@ class RuleEngine:
     def reset_task(self, task_id: str) -> None:
         for key in [k for k in self._timers if k[0] == task_id]:
             self._timers.pop(key, None)
+
+    def export_task_timers(self, task_id: str) -> dict[str, float]:
+        """Return persisted-ready sustained-condition start epochs for ``task_id``."""
+        return {
+            cond_key: first_epoch
+            for (tid, cond_key), first_epoch in self._timers.items()
+            if tid == task_id
+        }
+
+    def load_task_timers(self, task_id: str, timers: dict[str, Any] | None) -> None:
+        """Restore previously persisted sustained-condition timers for ``task_id``."""
+        self.reset_task(task_id)
+        if not isinstance(timers, dict):
+            return
+        for cond_key, value in timers.items():
+            if not isinstance(cond_key, str):
+                continue
+            try:
+                epoch = float(value)
+            except (TypeError, ValueError):
+                continue
+            if epoch > 0:
+                self._timers[(task_id, cond_key)] = epoch
 
     # ------------------------------------------------------------------ public
     def evaluate_success(self, task_id: str, rules: RulesSpec, ctx: EvalContext) -> TriResult:
@@ -132,10 +155,20 @@ class RuleEngine:
             "detail": "；".join(details[own_details:]),
         }
         if cond.kind == "log_contains":
-            log = ctx.evidence.log
-            check.update(path=log.path, value=cond.value)
+            log = ctx.evidence.target_log(cond.path)
+            check.update(path=cond.path or log.path, value=cond.value)
             if raw == FALSE:
                 check["code"] = "log_not_matched" if log.path else "log_not_configured"
+            elif raw == UNKNOWN:
+                check["code"] = (
+                    "log_stale" if log.available and not log.fresh
+                    else log.unavailable_code or "log_unreadable"
+                )
+        elif cond.kind == "log_matches_regex":
+            log = ctx.evidence.target_log(cond.path)
+            check.update(path=cond.path or log.path, pattern=cond.pattern)
+            if raw == FALSE:
+                check["code"] = "log_regex_not_matched" if log.path else "log_not_configured"
             elif raw == UNKNOWN:
                 check["code"] = (
                     "log_stale" if log.available and not log.fresh
@@ -262,21 +295,35 @@ class RuleEngine:
             details.append("进程树仍在运行")
             return FALSE
         if kind == "log_contains":
-            truth = ev.log_contains(cond.value or "")
+            truth = ev.log_contains(cond.value or "", path=cond.path)
+            target_log = ev.target_log(cond.path)
             if truth:
                 details.append(f"日志命中 {cond.value!r}")
             elif truth is None:
-                details.append(f"{ev.log.error or '日志不可用'}，无法判断 {cond.value!r}")
-            elif ev.log.path is None:
+                details.append(f"{target_log.error or '日志不可用'}，无法判断 {cond.value!r}")
+            elif target_log.path is None:
                 details.append(f"未配置日志，无法查找 {cond.value!r}")
             else:
                 details.append(f"日志未命中 {cond.value!r}")
             return TRUE if truth is True else UNKNOWN if truth is None else FALSE
+        if kind == "log_matches_regex":
+            truth = ev.log_matches_regex(cond.pattern or "", path=cond.path)
+            target_log = ev.target_log(cond.path)
+            if truth:
+                details.append(f"日志正则命中 {cond.pattern!r}")
+            elif truth is None:
+                details.append(f"{target_log.error or '日志不可用'}，无法匹配正则 {cond.pattern!r}")
+            elif target_log.path is None:
+                details.append(f"未配置日志，无法匹配正则 {cond.pattern!r}")
+            else:
+                details.append(f"日志正则未命中 {cond.pattern!r}")
+            return TRUE if truth is True else UNKNOWN if truth is None else FALSE
         if kind == "log_not_updated":
-            if not ev.log.available or ev.log.mtime is None:
+            latest_mtime = ev.latest_log_mtime()
+            if latest_mtime is None:
                 details.append("日志不可用，无法判断是否停止更新")
                 return UNKNOWN
-            age = max(0.0, ctx.now_epoch - ev.log.mtime)
+            age = max(0.0, ctx.now_epoch - latest_mtime)
             ok = age >= (cond.seconds or 0)
             details.append(f"日志已 {age:.0f}s 未更新（阈值 {cond.seconds}s）")
             return TRUE if ok else FALSE

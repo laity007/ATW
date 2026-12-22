@@ -33,9 +33,13 @@ process_create_time_tolerance_seconds: 0.05
 retention_days: 30
 max_log_scan_bytes: 8388608
 log_read_chunk_bytes: 1048576
+observation_full_interval_ticks: 6
+observation_cpu_delta_percent: 5.0
+observation_rss_delta_ratio: 0.1
 
 notification:
   # auto -> DingTalk when the webhook env is present, otherwise mock.
+  # Also supports: dingtalk | feishu | wecom | slack | webhook | smtp | mock
   provider: auto
   webhook_env: ATW_DINGTALK_WEBHOOK
   secret_env: ATW_DINGTALK_SECRET
@@ -45,6 +49,21 @@ notification:
   retry_max_seconds: 3600
   max_attempts: 0          # 0 = retry forever (persisted), 0 recommended
   timeout_seconds: 10
+  # Optional multi-channel pool with independent rate limits and per-task/event routing:
+  # channels:
+  #   ops_dingtalk:
+  #     provider: dingtalk
+  #     webhook_env: ATW_DINGTALK_WEBHOOK
+  #     secret_env: ATW_DINGTALK_SECRET
+  #     keyword: ATW
+  #     rate_limit_per_minute: 15
+  #   research_feishu:
+  #     provider: feishu
+  #     webhook_env: ATW_FEISHU_WEBHOOK
+  #     secret_env: ATW_FEISHU_SECRET
+  #     rate_limit_per_minute: 20
+  # default_channels:
+  #   - ops_dingtalk
 
 health_summary:
   enabled: false

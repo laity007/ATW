@@ -50,16 +50,76 @@ class PathsConfig(StrictModel):
     logs: str | None = None
 
 
+ProviderKind = Literal[
+    "dingtalk",
+    "feishu",
+    "wecom",
+    "slack",
+    "webhook",
+    "smtp",
+    "mock",
+]
+
+
+class ChannelConfig(StrictModel):
+    provider: ProviderKind
+    webhook_env: str | None = None
+    secret_env: str | None = None
+    keyword: str | None = None
+    rate_limit_per_minute: int = Field(default=15, ge=1, le=60)
+    timeout_seconds: float = Field(default=10.0, ge=1.0, le=60.0)
+    smtp_host: str | None = None
+    smtp_port: int = Field(default=587, ge=1, le=65535)
+    smtp_use_ssl: bool = False
+    smtp_starttls: bool = True
+    smtp_from: str | None = None
+    smtp_to: list[str] = Field(default_factory=list)
+    smtp_username_env: str | None = None
+    smtp_password_env: str | None = None
+
+
 class NotificationConfig(StrictModel):
-    provider: Literal["auto", "dingtalk", "mock"] = "auto"
+    provider: Literal[
+        "auto",
+        "dingtalk",
+        "feishu",
+        "wecom",
+        "slack",
+        "webhook",
+        "smtp",
+        "mock",
+    ] = "auto"
     webhook_env: str = "ATW_DINGTALK_WEBHOOK"
     secret_env: str = "ATW_DINGTALK_SECRET"
     keyword: str = "ATW"
-    rate_limit_per_minute: int = Field(default=15, ge=1, le=20)
+    rate_limit_per_minute: int = Field(default=15, ge=1, le=60)
     retry_base_seconds: float = Field(default=2.0, ge=0.1)
     retry_max_seconds: float = Field(default=3600.0, ge=1.0)
     max_attempts: int = Field(default=0, ge=0)
     timeout_seconds: float = Field(default=10.0, ge=1.0, le=60.0)
+    smtp_host: str | None = None
+    smtp_port: int = Field(default=587, ge=1, le=65535)
+    smtp_use_ssl: bool = False
+    smtp_starttls: bool = True
+    smtp_from: str | None = None
+    smtp_to: list[str] = Field(default_factory=list)
+    smtp_username_env: str | None = None
+    smtp_password_env: str | None = None
+    channels: dict[str, ChannelConfig] = Field(default_factory=dict)
+    default_channels: list[str] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def _validate_channels(self) -> NotificationConfig:
+        for name in self.default_channels:
+            if name not in self.channels:
+                raise ValueError(f"default_channels 包含未定义的通道: {name}")
+        return self
+
+    def keyword_for(self, channel_name: str) -> str:
+        ch = self.channels.get(channel_name)
+        if ch is not None and ch.keyword is not None:
+            return ch.keyword
+        return self.keyword
 
 
 class HealthSummaryConfig(StrictModel):
@@ -81,6 +141,17 @@ class HealthSummaryConfig(StrictModel):
             raise ValueError("health_summary.time 超出范围")
         return f"{hour:02d}:{minute:02d}"
 
+    @field_validator("timezone")
+    @classmethod
+    def _timezone(cls, value: str | None) -> str | None:
+        if not value:
+            return None
+        try:
+            ZoneInfo(value)
+        except ZoneInfoNotFoundError as exc:
+            raise ValueError(f"未知健康摘要时区: {value}") from exc
+        return value
+
 
 class Config(StrictModel):
     instance_id: str = Field(default_factory=lambda: socket.gethostname())
@@ -97,6 +168,9 @@ class Config(StrictModel):
     retention_days: int = Field(default=30, ge=1, le=3650)
     max_log_scan_bytes: int = Field(default=8 * 1024 * 1024, ge=1024)
     log_read_chunk_bytes: int = Field(default=1024 * 1024, ge=1024)
+    observation_full_interval_ticks: int = Field(default=6, ge=1, le=360)
+    observation_cpu_delta_percent: float = Field(default=5.0, ge=0.0, le=100.0)
+    observation_rss_delta_ratio: float = Field(default=0.1, ge=0.0, le=10.0)
     notification: NotificationConfig = Field(default_factory=NotificationConfig)
     health_summary: HealthSummaryConfig = Field(default_factory=HealthSummaryConfig)
     paths: PathsConfig = Field(default_factory=PathsConfig)
@@ -119,11 +193,12 @@ class Config(StrictModel):
         return self
 
     def health_zone(self) -> tzinfo:
-        """Timezone used for daily health summaries (configured or system-local)."""
+        """Timezone used for daily health summaries (health_summary.timezone > timezone > local)."""
         from datetime import datetime
 
-        if self.timezone:
-            return ZoneInfo(self.timezone)
+        tz_name = self.health_summary.timezone or self.timezone
+        if tz_name:
+            return ZoneInfo(tz_name)
         return datetime.now().astimezone().tzinfo or UTC
 
 

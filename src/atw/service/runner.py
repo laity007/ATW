@@ -21,8 +21,7 @@ from atw.monitoring.evidence import EvidenceMonitor
 from atw.monitoring.gpu import GpuMonitor
 from atw.monitoring.process import ProcessMonitor
 from atw.monitoring.supervisor import Supervisor
-from atw.notifications.dingtalk import DingTalkNotifier
-from atw.notifications.factory import build_notifier
+from atw.notifications.factory import build_notifier_pool
 from atw.notifications.worker import OutboxWorker
 from atw.rules.engine import RuleEngine
 from atw.service.lock import SingleInstanceLock
@@ -62,8 +61,14 @@ class ServiceRunner:
             db.connect()
             repo = Repository(db)
             boot = current_boot_identity()
-            notifier = build_notifier(self.cfg, self.paths.mock_notifications_file)
-            worker = OutboxWorker(repo, notifier, self.cfg.notification)
+            pool = build_notifier_pool(self.cfg, self.paths.mock_notifications_file)
+            notifier = pool.primary
+            worker = OutboxWorker(
+                repo,
+                pool.notifiers,
+                self.cfg.notification,
+                rate_limits=pool.rate_limits,
+            )
             process_monitor = ProcessMonitor(
                 create_time_tolerance=self.cfg.process_create_time_tolerance_seconds
             )
@@ -83,6 +88,7 @@ class ServiceRunner:
                 evidence_monitor,
                 gpu_monitor,
                 channel=notifier.channel,
+                default_channels=pool.default_channels,
             )
             recovery = supervisor.recover(boot)
             logger.info(
@@ -109,13 +115,23 @@ class ServiceRunner:
                 }),
                 session_started,
             )
-            route = notifier.route if isinstance(notifier, DingTalkNotifier) else "local"
+            route = getattr(notifier, "route", "local")
             repo.set_state(
                 "notification_route",
-                json.dumps({"session_id": session_id, "channel": notifier.channel, "route": route}),
+                json.dumps({
+                    "session_id": session_id,
+                    "channel": notifier.channel,
+                    "route": route,
+                    "routes": pool.routes,
+                }),
                 session_started,
             )
-            logger.info("notification channel=%s route=%s", notifier.channel, route)
+            logger.info(
+                "notification channel=%s route=%s channels=%s",
+                notifier.channel,
+                route,
+                sorted(pool.notifiers),
+            )
             task_service = TaskService(
                 self.cfg,
                 self.paths,
@@ -124,6 +140,8 @@ class ServiceRunner:
                 session_id=session_id,
                 boot_id=boot.boot_id,
                 channel=notifier.channel,
+                default_channels=pool.default_channels,
+                available_channels=set(pool.notifiers),
             )
             watcher.start()
 
@@ -144,7 +162,7 @@ class ServiceRunner:
             # Immediate first pass: pending inbox and previously queued outbox.
             self._drain_inbox(task_service)
             worker.start(self.cfg.outbox_interval_seconds)
-            repo.purge_retention(self.cfg.retention_days)
+            repo.purge_retention(self.cfg.retention_days, paths=self.paths)
 
             last_scan = 0.0
             last_sample = 0.0
@@ -164,7 +182,7 @@ class ServiceRunner:
                         supervisor.maybe_daily_health(session_started)
                         last_health = now_mono
                     if now_mono - last_retention >= 3600.0:
-                        removed = repo.purge_retention(self.cfg.retention_days)
+                        removed = repo.purge_retention(self.cfg.retention_days, paths=self.paths)
                         logger.info("retention cleanup: %s", removed)
                         last_retention = now_mono
                 except Exception:
